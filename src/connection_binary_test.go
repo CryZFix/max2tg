@@ -182,3 +182,29 @@ func TestWebSocketAcknowledgementUsesServerSequence(t *testing.T) {
 		t.Fatalf("unexpected acknowledgement: %v", payload)
 	}
 }
+
+func TestReadMessageUsesMAXIDsAndTimestamp(t *testing.T) {
+	const chatID, messageID, timestamp = -72037306845707, 72137912341234, 1784000123456
+	request := NewRequestBuilder(nil).ReadMessage(chatID, messageID, timestamp)
+	frame, err := buildWebSocketFrame(nil, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := decodeWebSocketFrame(frame)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, ok := decoded["payload"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("unexpected read mark payload: %v", decoded)
+	}
+	if decoded["opcode"] != int(CHAT_MARK) || body["type"] != "READ_MESSAGE" {
+		t.Fatalf("unexpected read mark request: %v", decoded)
+	}
+	if ParseID(body["chatId"]) != chatID || ParseID(body["messageId"]) != messageID {
+		t.Fatalf("incorrect read mark IDs: %v", body)
+	}
+	if mark, ok := parseInt64(body["mark"]); !ok || mark != timestamp {
+		t.Fatalf("incorrect read mark timestamp: %v", body["mark"])
+	}
+}

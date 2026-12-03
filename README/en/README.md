@@ -317,6 +317,10 @@ ping_timeout: 1m30s
 
 # MAX authorization retry interval
 auth_retry_interval: 5m
+
+# MAX read marks after confirmed Telegram delivery
+read_messages: false
+read_messages_delay: 2s
 ```
 
 ### Saving media to disk
@@ -351,6 +355,10 @@ download_cleanup_interval: 1h
 ```
 
 Files downloaded less than 10 minutes ago are never deleted, so media that is being sent to Telegram right now is not removed.
+
+### Read marks
+
+With `read_messages` enabled, the bridge sends a MAX read mark after Telegram returns message IDs for every part it sends. If an attachment cannot be downloaded, exceeds the size limit, or Telegram fails to confirm one of the parts, the bridge skips the read mark for that message. The bridge skips marks for your own MAX messages.
 
 ### Message format
 

@@ -499,7 +499,7 @@ func (c *Connection) acknowledge(payload WebSocketPayload) {
 		if chatID == 0 || messageID == 0 {
 			return
 		}
-		body = struct {
+		body = &struct {
 			ChatID    maxInteger `msgpack:"chatId"`
 			MessageID maxInteger `msgpack:"messageId"`
 		}{maxInteger(chatID), maxInteger(messageID)}

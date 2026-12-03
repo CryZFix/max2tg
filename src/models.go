@@ -192,6 +192,8 @@ type Config struct {
 
 	PingTimeout       time.Duration `yaml:"ping_timeout"`
 	AuthRetryInterval time.Duration `yaml:"auth_retry_interval"`
+	ReadMessages      bool          `yaml:"read_messages"`
+	ReadMessagesDelay time.Duration `yaml:"read_messages_delay"`
 
 	MessageFormat MessageFormatConfig `yaml:"message_format"`
 	Formatter     *Formatter          `yaml:"-"`

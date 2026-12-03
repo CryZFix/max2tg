@@ -44,6 +44,7 @@ const (
 
 	DefaultPingTimeout       = 90 * time.Second
 	DefaultAuthRetryInterval = 5 * time.Minute
+	DefaultReadMessagesDelay = 2 * time.Second
 
 	DefaultUserAgent    = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 YaBrowser/26.8.3.1016 Safari/537.36"
 	DefaultLocale       = "ru"
@@ -112,6 +113,7 @@ var DefaultConfig = &Config{
 	MediaDownloadRetryDelay: DefaultMediaDownloadRetryDelay,
 	PingTimeout:             DefaultPingTimeout,
 	AuthRetryInterval:       DefaultAuthRetryInterval,
+	ReadMessagesDelay:       DefaultReadMessagesDelay,
 	VideoHeaders:            DefaultVideoHeaders,
 	AudioHeaders:            DefaultAudioHeaders,
 	UserAgent: &UserAgentConfig{
@@ -127,7 +129,7 @@ var DefaultConfig = &Config{
 }
 
 func LoadConfig(configPath string) (*Config, error) {
-	cfg := &Config{}
+	cfg := &Config{ReadMessagesDelay: DefaultReadMessagesDelay}
 
 	if _, err := os.Stat(configPath); err == nil {
 		data, err := os.ReadFile(configPath)
@@ -375,6 +377,11 @@ ping_timeout: %s
 # RU: Интервал повторной авторизации после отклонения сессии MAX
 auth_retry_interval: %s
 
+# EN: Mark incoming messages as read in MAX after confirmed delivery to Telegram
+# RU: Отмечать входящие сообщения прочитанными в MAX после подтверждения доставки в Telegram
+read_messages: false
+read_messages_delay: %s
+
 # EN: default Telegram group for auto-routing MAX chats without explicit routes
 #     each such chat will get its own forum topic created automatically
 # RU: группа Telegram по умолчанию для автоматической маршрутизации чатов MAX без явных маршрутов
@@ -486,6 +493,7 @@ audio_headers: |
 		DefaultMediaDownloadMaxRetries, DefaultMediaDownloadRetryDelay,
 		DefaultPingTimeout,
 		DefaultAuthRetryInterval,
+		DefaultReadMessagesDelay,
 		DefaultUserAgent,
 		DefaultLocale,
 		DefaultDeviceLocale,

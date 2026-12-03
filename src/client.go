@@ -451,6 +451,41 @@ func (c *Client) IsAlive() bool {
 	return c.connection.IsConnected() && c.me != nil && c.running
 }
 
+// MarkAsRead schedules a MAX read mark for a message already delivered to Telegram.
+func (c *Client) MarkAsRead(message Message) {
+	if !c.config.ReadMessages {
+		return
+	}
+	c.mu.RLock()
+	me, connectionTime := c.me, c.connectionTime
+	c.mu.RUnlock()
+	mark := GetMessageTime(message)
+	chatID, messageID := message.ChatID, message.ID
+	if me == nil || message.SenderID == me.ID || chatID == 0 || messageID == 0 || mark <= 0 {
+		return
+	}
+	time.AfterFunc(c.config.ReadMessagesDelay, func() {
+		c.mu.RLock()
+		sameSession := c.connectionTime == connectionTime
+		c.mu.RUnlock()
+		if !sameSession || !c.IsAlive() {
+			return
+		}
+		request := c.connection.GetRequestBuilder().ReadMessage(chatID, messageID, mark)
+		response, err := c.connection.sendAndReceive(request, 10*time.Second)
+		if err == nil {
+			opcode, _ := parseInt(response["opcode"])
+			cmd, _ := parseInt(response["cmd"])
+			if opcode != int(CHAT_MARK) || cmd != 1 {
+				err = NewInvalidResponseError("MAX did not confirm the read mark")
+			}
+		}
+		if err != nil {
+			Logf("Failed to mark MAX message %d in chat %d as read: %v", messageID, chatID, err)
+		}
+	})
+}
+
 func (c *Client) GetMe() *Me {
 	c.mu.RLock()
 	defer c.mu.RUnlock()

@@ -21,7 +21,7 @@ func NewRequestBuilder(config *Config) *RequestBuilder {
 	}
 }
 
-func (rb *RequestBuilder) buildBaseRequest(opcode Opcode, payload map[string]interface{}) WebSocketPayload {
+func (rb *RequestBuilder) buildBaseRequest(opcode Opcode, payload interface{}) WebSocketPayload {
 	rb.mu.Lock()
 	defer rb.mu.Unlock()
 	request := WebSocketPayload{
@@ -96,6 +96,16 @@ func (rb *RequestBuilder) Authenticate(chatsCount int) WebSocketPayload {
 		"draftsSync":   0,
 	}
 	return rb.buildBaseRequest(AUTH, payload)
+}
+
+func (rb *RequestBuilder) ReadMessage(chatID, messageID int, mark int64) WebSocketPayload {
+	payload := &struct {
+		Type      string     `msgpack:"type"`
+		ChatID    maxInteger `msgpack:"chatId"`
+		MessageID maxInteger `msgpack:"messageId"`
+		Mark      int64      `msgpack:"mark"`
+	}{"READ_MESSAGE", maxInteger(chatID), maxInteger(messageID), mark}
+	return rb.buildBaseRequest(CHAT_MARK, payload)
 }
 
 func (rb *RequestBuilder) GetContacts(contactIDs []int) WebSocketPayload {

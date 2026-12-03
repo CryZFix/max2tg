@@ -348,6 +348,9 @@ func ProcessMessage(client *src.Client, db *src.Database, sender *src.TelegramSe
 		ts := src.GetMessageTime(message)
 		db.AddMessage(int64(message.ID), int64(tgMsgID), int64(message.SenderID), ts, 0, message.ChatID)
 		src.Logf("Control message %d saved with TG ID %d", message.ID, tgMsgID)
+		if tgMsgID > 0 {
+			client.MarkAsRead(message)
+		}
 		return
 	}
 
@@ -360,12 +363,15 @@ func ProcessMessage(client *src.Client, db *src.Database, sender *src.TelegramSe
 
 	maxProxy := src.GetMaxProxy(cfg)
 
+	deliveryConfirmed := true
 	var mediaNotes []string
 	collect := func(list *[]*src.MediaFile, media *src.MediaFile) bool {
 		if media == nil {
+			deliveryConfirmed = false
 			return false
 		}
 		if media.TooLarge {
+			deliveryConfirmed = false
 			mediaNotes = append(mediaNotes, cfg.Formatter.FileTooLarge(media.Size))
 			return false
 		}
@@ -373,78 +379,51 @@ func ProcessMessage(client *src.Client, db *src.Database, sender *src.TelegramSe
 		return true
 	}
 
-	for _, attach := range message.Attaches {
-		switch attach.Type {
-		case src.AttachmentTypeAudio:
-			if attach.AudioURL != "" {
+	attachmentGroups := [][]src.Attachment{message.Attaches}
+	if message.ForwardedMessage != nil {
+		attachmentGroups = append(attachmentGroups, message.ForwardedMessage.Attaches)
+	}
+	for _, attachments := range attachmentGroups {
+		for _, attach := range attachments {
+			switch attach.Type {
+			case src.AttachmentTypeAudio:
+				if attach.AudioURL == "" {
+					deliveryConfirmed = false
+					continue
+				}
 				media := src.DownloadAudio(attach.AudioURL, attach.AudioID, cfg.DownloadPath, cfg.AudioHeaders, cfg.UserAgent.UserAgent, maxProxy, cfg.MediaDownloadMaxRetries, cfg.MediaDownloadRetryDelay, cfg.SaveMedia, cfg.GetTelegramFileSizeLimit())
 				if collect(&audios, media) {
-					dur := 0
+					duration := 0
 					if attach.AudioDuration != nil {
-						dur = *attach.AudioDuration
+						duration = *attach.AudioDuration
 					}
-					audioDurations = append(audioDurations, dur)
+					audioDurations = append(audioDurations, duration)
 				}
-			}
-		case src.AttachmentTypeFile:
-			url, err := client.GetFileLink(attach, message)
-			if err == nil {
+			case src.AttachmentTypeFile:
+				url, err := client.GetFileLink(attach, message)
+				if err != nil {
+					deliveryConfirmed = false
+					continue
+				}
 				media := src.DownloadFile(url, attach.FileID, attach.FileName, attach.FileSize, cfg.DownloadPath, cfg.UserAgent.UserAgent, maxProxy, cfg.MediaDownloadMaxRetries, cfg.MediaDownloadRetryDelay, cfg.SaveMedia, cfg.GetTelegramFileSizeLimit())
 				if src.IsAudioFile(attach.FileName) {
 					collect(&audioFiles, media)
 				} else {
 					collect(&files, media)
 				}
-			}
-		case src.AttachmentTypePhoto:
-			if attach.BaseURL != "" && attach.PhotoToken != "" {
-				media := src.DownloadPhoto(attach.BaseURL, attach.PhotoToken, attach.PhotoID, cfg.DownloadPath, cfg.UserAgent.UserAgent, maxProxy, cfg.MediaDownloadMaxRetries, cfg.MediaDownloadRetryDelay, cfg.SaveMedia, cfg.GetTelegramFileSizeLimit())
-				collect(&images, media)
-			}
-		case src.AttachmentTypeVideo:
-			url, err := client.GetVideoLink(attach, message)
-			if err == nil {
-				media := src.DownloadVideo(url, attach.VideoID, cfg.DownloadPath, cfg.VideoHeaders, cfg.UserAgent.UserAgent, maxProxy, cfg.MediaDownloadMaxRetries, cfg.MediaDownloadRetryDelay, cfg.SaveMedia, cfg.GetTelegramFileSizeLimit())
-				collect(&videos, media)
-			}
-		}
-	}
-
-	if message.ForwardedMessage != nil {
-		for _, attach := range message.ForwardedMessage.Attaches {
-			switch attach.Type {
 			case src.AttachmentTypePhoto:
-				if attach.BaseURL != "" && attach.PhotoToken != "" {
-					media := src.DownloadPhoto(attach.BaseURL, attach.PhotoToken, attach.PhotoID, cfg.DownloadPath, cfg.UserAgent.UserAgent, maxProxy, cfg.MediaDownloadMaxRetries, cfg.MediaDownloadRetryDelay, cfg.SaveMedia, cfg.GetTelegramFileSizeLimit())
-					collect(&images, media)
+				if attach.BaseURL == "" || attach.PhotoToken == "" {
+					deliveryConfirmed = false
+					continue
 				}
+				collect(&images, src.DownloadPhoto(attach.BaseURL, attach.PhotoToken, attach.PhotoID, cfg.DownloadPath, cfg.UserAgent.UserAgent, maxProxy, cfg.MediaDownloadMaxRetries, cfg.MediaDownloadRetryDelay, cfg.SaveMedia, cfg.GetTelegramFileSizeLimit()))
 			case src.AttachmentTypeVideo:
 				url, err := client.GetVideoLink(attach, message)
-				if err == nil {
-					media := src.DownloadVideo(url, attach.VideoID, cfg.DownloadPath, cfg.VideoHeaders, cfg.UserAgent.UserAgent, maxProxy, cfg.MediaDownloadMaxRetries, cfg.MediaDownloadRetryDelay, cfg.SaveMedia, cfg.GetTelegramFileSizeLimit())
-					collect(&videos, media)
+				if err != nil {
+					deliveryConfirmed = false
+					continue
 				}
-			case src.AttachmentTypeFile:
-				url, err := client.GetFileLink(attach, message)
-				if err == nil {
-					media := src.DownloadFile(url, attach.FileID, attach.FileName, attach.FileSize, cfg.DownloadPath, cfg.UserAgent.UserAgent, maxProxy, cfg.MediaDownloadMaxRetries, cfg.MediaDownloadRetryDelay, cfg.SaveMedia, cfg.GetTelegramFileSizeLimit())
-					if src.IsAudioFile(attach.FileName) {
-						collect(&audioFiles, media)
-					} else {
-						collect(&files, media)
-					}
-				}
-			case src.AttachmentTypeAudio:
-				if attach.AudioURL != "" {
-					media := src.DownloadAudio(attach.AudioURL, attach.AudioID, cfg.DownloadPath, cfg.AudioHeaders, cfg.UserAgent.UserAgent, maxProxy, cfg.MediaDownloadMaxRetries, cfg.MediaDownloadRetryDelay, cfg.SaveMedia, cfg.GetTelegramFileSizeLimit())
-					if collect(&audios, media) {
-						dur := 0
-						if attach.AudioDuration != nil {
-							dur = *attach.AudioDuration
-						}
-						audioDurations = append(audioDurations, dur)
-					}
-				}
+				collect(&videos, src.DownloadVideo(url, attach.VideoID, cfg.DownloadPath, cfg.VideoHeaders, cfg.UserAgent.UserAgent, maxProxy, cfg.MediaDownloadMaxRetries, cfg.MediaDownloadRetryDelay, cfg.SaveMedia, cfg.GetTelegramFileSizeLimit()))
 			}
 		}
 	}
@@ -502,6 +481,10 @@ func ProcessMessage(client *src.Client, db *src.Database, sender *src.TelegramSe
 			if len(mediaGroupIDs) > 0 {
 				tgMsgID = mediaGroupIDs[0]
 			}
+			deliveryConfirmed = deliveryConfirmed && len(mediaGroupIDs) == len(allFiles)
+			for _, id := range mediaGroupIDs {
+				deliveryConfirmed = deliveryConfirmed && id > 0
+			}
 		}
 
 		if hasAudioFiles {
@@ -511,6 +494,7 @@ func ProcessMessage(client *src.Client, db *src.Database, sender *src.TelegramSe
 					caption = output
 				}
 				audioMsgID, err := sender.SendAudio(audioFile, caption, message.ChatID, replyToMsgID)
+				deliveryConfirmed = deliveryConfirmed && err == nil && audioMsgID > 0
 				if err != nil {
 					src.Logf("Failed to send audio file to Telegram: %v", err)
 				} else if tgMsgID == 0 {
@@ -525,7 +509,8 @@ func ProcessMessage(client *src.Client, db *src.Database, sender *src.TelegramSe
 				if i < len(audioDurations) {
 					dur = audioDurations[i]
 				}
-				_, err := sender.SendVoice(audio, message.ChatID, replyToMsgID, dur)
+				voiceMsgID, err := sender.SendVoice(audio, message.ChatID, replyToMsgID, dur)
+				deliveryConfirmed = deliveryConfirmed && err == nil && voiceMsgID > 0
 				if err != nil {
 					src.Logf("Failed to send voice to Telegram: %v", err)
 				}
@@ -534,6 +519,7 @@ func ProcessMessage(client *src.Client, db *src.Database, sender *src.TelegramSe
 
 		if hasAudio || (hasAudioFiles && hasMediaFiles) {
 			textMsgID, err := sender.SendMessage(output, message.ChatID, nil)
+			deliveryConfirmed = deliveryConfirmed && err == nil && textMsgID > 0
 			if err != nil {
 				src.Logf("Failed to send audio caption message to Telegram: %v", err)
 			} else if tgMsgID == 0 {
@@ -545,6 +531,9 @@ func ProcessMessage(client *src.Client, db *src.Database, sender *src.TelegramSe
 	ts := src.GetMessageTime(message)
 	db.AddMessage(int64(message.ID), int64(tgMsgID), int64(message.SenderID), ts, 0, message.ChatID)
 	src.Logf("Message %d sent to Telegram with TG ID %d", message.ID, tgMsgID)
+	if deliveryConfirmed && tgMsgID > 0 {
+		client.MarkAsRead(message)
+	}
 }
 
 func HandleEditedMessage(client *src.Client, db *src.Database, sender *src.TelegramSender, message src.Message, userNames *src.SafeMap, channelNames *src.SafeIntMap, cfg *src.Config) {

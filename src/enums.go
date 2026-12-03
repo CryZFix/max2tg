@@ -15,6 +15,7 @@ const (
 	GET_CONTACTS   Opcode = 32
 	GET_CHATS      Opcode = 48
 	GET_MESSAGES   Opcode = 49
+	CHAT_MARK      Opcode = 50
 	SUBSCRIBE_CHAT Opcode = 75
 	SEND_MESSAGE   Opcode = 64
 	DELETE_MESSAGE Opcode = 66
