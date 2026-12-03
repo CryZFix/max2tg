@@ -382,6 +382,10 @@ auth_retry_interval: %s
 read_messages: false
 read_messages_delay: %s
 
+# EN: Send additional MAX web-client requests when connecting and syncing chats
+# RU: Выполнять дополнительные запросы веб-клиента MAX при подключении и синхронизации
+client_emulation: false
+
 # EN: default Telegram group for auto-routing MAX chats without explicit routes
 #     each such chat will get its own forum topic created automatically
 # RU: группа Telegram по умолчанию для автоматической маршрутизации чатов MAX без явных маршрутов

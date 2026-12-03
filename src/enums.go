@@ -9,26 +9,32 @@ type WebSocketPayload map[string]interface{}
 type Opcode int32
 
 const (
-	PING           Opcode = 1
-	INIT           Opcode = 6
-	AUTH           Opcode = 19
-	GET_CONTACTS   Opcode = 32
-	GET_CHATS      Opcode = 48
-	GET_MESSAGES   Opcode = 49
-	CHAT_MARK      Opcode = 50
-	SUBSCRIBE_CHAT Opcode = 75
-	SEND_MESSAGE   Opcode = 64
-	DELETE_MESSAGE Opcode = 66
-	EDIT_MESSAGE   Opcode = 67
-	GET_MESSAGE    Opcode = 71
-	GET_VIDEO      Opcode = 83
-	GET_FILE       Opcode = 88
-	IMAGE_UPLOAD   Opcode = 80
-	VIDEO_UPLOAD   Opcode = 82
-	FILE_UPLOAD    Opcode = 87
-	NOTIF_ATTACH   Opcode = 136
-	ON_MESSAGE     Opcode = 128
-	SET_REACTION   Opcode = 178
+	PING                 Opcode = 1
+	INIT                 Opcode = 6
+	AUTH                 Opcode = 19
+	SYNC_ASSETS          Opcode = 27
+	GET_CONTACTS         Opcode = 32
+	GET_PRESENCE         Opcode = 35
+	GET_CHATS            Opcode = 48
+	GET_MESSAGES         Opcode = 49
+	CHAT_MARK            Opcode = 50
+	SUBSCRIBE_CHAT       Opcode = 75
+	SEND_MESSAGE         Opcode = 64
+	DELETE_MESSAGE       Opcode = 66
+	EDIT_MESSAGE         Opcode = 67
+	GET_MESSAGE          Opcode = 71
+	GET_VIDEO            Opcode = 83
+	GET_FILE             Opcode = 88
+	IMAGE_UPLOAD         Opcode = 80
+	VIDEO_UPLOAD         Opcode = 82
+	FILE_UPLOAD          Opcode = 87
+	NOTIF_ATTACH         Opcode = 136
+	ON_MESSAGE           Opcode = 128
+	SET_REACTION         Opcode = 178
+	GET_STORIES          Opcode = 208
+	GET_STORIES_PREVIEWS Opcode = 209
+	SYNC_FOLDERS         Opcode = 272
+	SYNC_BANNERS         Opcode = 302
 )
 
 type MessageStatus int32

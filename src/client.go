@@ -14,6 +14,9 @@ type Client struct {
 	connectionTime    time.Time
 	disconnectionTime time.Time
 
+	emulationMu sync.Mutex
+	openChatID  int
+
 	messageHandlers         []func(Message)
 	deletedHandlers         []func(Message)
 	editedHandlers          []func(Message)

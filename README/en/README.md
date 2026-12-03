@@ -321,6 +321,9 @@ auth_retry_interval: 5m
 # MAX read marks after confirmed Telegram delivery
 read_messages: false
 read_messages_delay: 2s
+
+# Extra MAX web-client requests
+client_emulation: false
 ```
 
 ### Saving media to disk
@@ -359,6 +362,10 @@ Files downloaded less than 10 minutes ago are never deleted, so media that is be
 ### Read marks
 
 With `read_messages` enabled, the bridge sends a MAX read mark after Telegram returns message IDs for every part it sends. If an attachment cannot be downloaded, exceeds the size limit, or Telegram fails to confirm one of the parts, the bridge skips the read mark for that message. The bridge skips marks for your own MAX messages.
+
+### MAX web client emulation
+
+With `client_emulation` enabled, the bridge requests chat lists, folders, banners, stickers, reactions, stories, and contact presence after login and reconnection. During history sync it switches the subscription to the current chat. The option is off by default and is independent of `read_messages`.
 
 ### Message format
 

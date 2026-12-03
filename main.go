@@ -678,6 +678,7 @@ func HandleDeletedMessage(client *src.Client, db *src.Database, sender *src.Tele
 
 func SyncChatHistory(client *src.Client, db *src.Database, sender *src.TelegramSender, userNames *src.SafeMap, channelNames *src.SafeIntMap, cfg *src.Config, chatID int) {
 	src.Logf("Starting chat history synchronization for chat %d...", chatID)
+	client.OpenChat(chatID)
 
 	messages, err := client.GetMessages(chatID, cfg.SyncHistoryDepth, 0, nil)
 	if err != nil {
@@ -800,6 +801,7 @@ func main() {
 
 	client.OnAfterReconnect(func() {
 		src.Logf("Reconnected!")
+		client.EmulateWebClient()
 		if cfg.TGDebugUserID != 0 {
 			if err := telegramSender.SendDebugMessage(cfg.Formatter.Reconnected(), cfg.TGDebugUserID); err != nil {
 				src.Logf("Failed to send reconnect debug message: %v", err)
@@ -846,6 +848,7 @@ func main() {
 	}
 	notifyMaxStartupRecovery(db, telegramSender, cfg)
 	src.Logf("Connected as %s (ID: %d)", me.FirstName, me.ID)
+	client.EmulateWebClient()
 
 	explicitRouteIDs := make(map[int]bool)
 	for _, route := range cfg.ChatRoutes {
