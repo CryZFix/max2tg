@@ -24,11 +24,16 @@ import (
 
 	"github.com/pierrec/lz4/v4"
 	"github.com/vmihailenco/msgpack/v5"
+	"github.com/vmihailenco/msgpack/v5/msgpcode"
 )
 
 const (
 	mobileHost        = "api.oneme.ru:443"
 	mobileFrameHeader = 10
+	maxMAXFrameBody   = 1<<24 - 1 // The MAX header has a 24-bit body length.
+	maxMAXDecodedBody = 32 << 20
+	maxMAXValues      = 250_000 // Shared by all candidate offsets in a frame.
+	maxMAXDepth       = 64
 	mobileSessionFile = "data/max-mobile-session.json"
 	// Keep this paired version/build fingerprint from a currently supported
 	// Android release. The server rejects older versions during AUTH_REQUEST.
@@ -374,10 +379,11 @@ func (t *mobileTransport) roundTripFrame(frame []byte, wantOp, wantSeq uint16) (
 		}
 		payload, err := decodeMobilePayload(body, header[6])
 		if err != nil {
-			t.debugf("RX op=%d seq=%d flags=%d bytes=%d decode=failed", op, seq, header[6], length)
-			return nil, err
+			return nil, fmt.Errorf("MAX mobile frame (%s): %w", maxFrameSummary(header, length), err)
 		}
-		t.debugf("RX op=%d seq=%d flags=%d bytes=%d payload=%s", op, seq, header[6], length, t.debugValue(payload))
+		if t.debug != nil {
+			t.debugf("RX op=%d seq=%d flags=%d bytes=%d payload=%s", op, seq, header[6], length, t.debugValue(payload))
+		}
 		if serverError, _ := payload["error"].(string); serverError != "" {
 			return nil, errors.New(serverError)
 		}
@@ -456,6 +462,11 @@ func redactMobileDebugValue(value interface{}, key string) interface{} {
 
 func isSensitiveMobileDebugKey(key string) bool {
 	key = strings.ToLower(key)
+	// "opcode" contains the substring "code", but is protocol metadata and
+	// is essential when diagnosing an unhandled server notification.
+	if key == "opcode" {
+		return false
+	}
 	for _, marker := range []string{"token", "secret", "password", "phone", "code", "signature", "url", "device", "instance"} {
 		if strings.Contains(key, marker) {
 			return true
@@ -474,42 +485,118 @@ func isSafeMobileDebugKey(key string) bool {
 }
 
 func decodeMobilePayload(body []byte, flags byte) (map[string]interface{}, error) {
-	working := body
-	var lastDecompressErr error
+	if len(body) > maxMAXFrameBody {
+		return nil, fmt.Errorf("MAX frame body exceeds %d-byte limit", maxMAXFrameBody)
+	}
 	if flags != 0 {
-		var decoded []byte
-		for size := len(body)*3 + 1024; size <= len(body)*512+1024; size *= 2 {
+		limit := int(min(maxMAXDecodedBody, int64(len(body))*512+1024))
+		for size := min(limit, len(body)*3+1024); ; size = min(limit, size*2) {
 			candidate := make([]byte, size)
 			n, err := lz4.UncompressBlock(body, candidate)
-			if err != nil {
-				lastDecompressErr = err
-			}
 			if err == nil && n > 0 {
-				decoded = candidate[:n]
+				body = candidate[:n]
 				break
 			}
+			if err == nil {
+				break // LZ4 reports an uncompressed block.
+			}
+			if size == limit {
+				return nil, fmt.Errorf("invalid LZ4 payload or output exceeds %d-byte limit: %w", limit, err)
+			}
 		}
-		if len(decoded) > 0 {
-			working = decoded
-		}
-	}
-	if flags != 0 && len(working) == len(body) && lastDecompressErr != nil {
-		return nil, fmt.Errorf("could not decompress LZ4 payload: %w", lastDecompressErr)
 	}
 	// Some current web responses include a protocol-specific prefix before the
 	// MessagePack map. Scan enough of the prefix to find the actual payload.
-	// Restricting this to the first 12 bytes misses large AUTH responses.
-	for offset := 0; offset < len(working) && offset < 64*1024; offset++ {
-		h := working[offset]
-		if !((h >= 0x80 && h <= 0x8f) || h == 0xde || h == 0xdf) {
+	var reader bytes.Reader
+	decoder := msgpack.NewDecoder(&reader)
+	valuesLeft := maxMAXValues
+	bytesLeft := len(body) + 64*1024
+	var lastErr error
+	for offset := 0; offset < len(body) && offset < 64*1024; offset++ {
+		code := body[offset]
+		if !msgpcode.IsFixedMap(code) && code != msgpcode.Map16 && code != msgpcode.Map32 {
 			continue
 		}
+		reader.Reset(body[offset:])
+		if err := validateMAXValue(decoder, &reader, 0, &valuesLeft); err != nil {
+			if lastErr == nil {
+				lastErr = err
+			}
+			if valuesLeft == 0 {
+				break
+			}
+			continue
+		}
+		size := len(body) - offset - reader.Len()
+		if size > bytesLeft {
+			return nil, fmt.Errorf("MessagePack prefix scan exceeded decode budget (%d-byte body)", len(body))
+		}
+		bytesLeft -= size
+		reader.Reset(body[offset : offset+size])
 		var result map[string]interface{}
-		if err := msgpack.NewDecoder(bytes.NewReader(working[offset:])).Decode(&result); err == nil && result != nil {
+		if err := decoder.Decode(&result); err == nil && result != nil {
 			return result, nil
+		} else if lastErr == nil {
+			lastErr = err
 		}
 	}
-	return nil, errors.New("could not decode mobile response")
+	if lastErr != nil {
+		return nil, fmt.Errorf("could not decode MAX MessagePack (%d-byte body): %w", len(body), lastErr)
+	}
+	return nil, fmt.Errorf("no MessagePack map in MAX payload (%d-byte body)", len(body))
+}
+
+// Validate the wire structure before using msgpack's generic decoder, which
+// uses declared collection lengths as allocation hints.
+func validateMAXValue(d *msgpack.Decoder, r *bytes.Reader, depth int, valuesLeft *int) error {
+	if depth > maxMAXDepth {
+		return fmt.Errorf("MessagePack nesting exceeds %d levels", maxMAXDepth)
+	}
+	if *valuesLeft == 0 {
+		return fmt.Errorf("MessagePack validation exceeded %d values", maxMAXValues)
+	}
+	*valuesLeft -= 1
+	code, err := d.PeekCode()
+	if err != nil {
+		return err
+	}
+	var count, valuesPerEntry int
+	switch {
+	case msgpcode.IsFixedMap(code), code == msgpcode.Map16, code == msgpcode.Map32:
+		count, err = d.DecodeMapLen()
+		valuesPerEntry = 2
+	case msgpcode.IsFixedArray(code), code == msgpcode.Array16, code == msgpcode.Array32:
+		count, err = d.DecodeArrayLen()
+		valuesPerEntry = 1
+	case msgpcode.IsString(code), msgpcode.IsBin(code), msgpcode.IsExt(code):
+		if msgpcode.IsExt(code) {
+			_, count, err = d.DecodeExtHeader()
+		} else {
+			count, err = d.DecodeBytesLen()
+		}
+		if err != nil {
+			return err
+		}
+		if count < 0 || count > r.Len() {
+			return fmt.Errorf("MessagePack scalar length %d exceeds remaining %d bytes", count, r.Len())
+		}
+		_, err = r.Seek(int64(count), io.SeekCurrent)
+		return err
+	default:
+		return d.Skip()
+	}
+	if err != nil {
+		return err
+	}
+	if count < 0 || count > min(r.Len(), *valuesLeft)/valuesPerEntry {
+		return fmt.Errorf("MessagePack collection length %d exceeds remaining bytes or value budget", count)
+	}
+	for range count * valuesPerEntry {
+		if err := validateMAXValue(d, r, depth+1, valuesLeft); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func isMobileDeviceID(value string) bool {

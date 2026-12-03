@@ -105,6 +105,8 @@ TG_DEBUG_USER_ID=your_telegram_user_id
 
 `TG_DEBUG_USER_ID` is optional for debug notifications. If set, the bot will send you personal messages on disconnect, reconnect, when MAX rejects an expired or invalid session token (`login.token`), and if MAX is unavailable at startup. Startup-failure notifications are sent once per outage; after MAX becomes available again, the bot sends a recovery notification. The token notification is also sent once per failure episode and resumes after a successful MAX authorization. Open a private chat with the bot and send `/start` first, otherwise Telegram rejects personal messages. This user is also the only one allowed to run `/maxdelete`. You can find your ID via [@userinfobot](https://t.me/userinfobot).
 
+When MAX rejects a session, the bot rereads `MAX_TOKEN` and `MAX_DEVICE_ID` from the `.env` file before each authorization retry. Update the file to restore the session without restarting. If `TG_DEBUG_USER_ID` is set, the bot sends a recovery notification.
+
 ### Native Telegram voice messages
 
 Telegram `Voice` is forwarded as a native MAX voice note through the configured web token: the bridge opens a binary web session, requests an `uploadAudio` slot, uploads the OGG, and sends an `AUDIO` attachment with duration and waveform.
@@ -312,6 +314,9 @@ media_download_retry_delay: 1s
 
 # How long to wait for a WebSocket ping response before reconnecting
 ping_timeout: 1m30s
+
+# MAX authorization retry interval
+auth_retry_interval: 5m
 ```
 
 ### Saving media to disk

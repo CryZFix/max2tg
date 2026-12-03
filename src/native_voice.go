@@ -21,10 +21,11 @@ func (c *Client) sendWebVoice(chatID int, text string, media MediaUpload, replyT
 		return c.sendVoiceAsFile(chatID, text, media, replyToMsgID, err)
 	}
 	defer transport.Close()
-	if _, err := transport.webHello(c.config); err != nil {
+	credentials := c.connection.credentials()
+	if _, err := transport.webHello(credentials); err != nil {
 		return c.sendVoiceAsFile(chatID, text, media, replyToMsgID, fmt.Errorf("web voice HELLO: %w", err))
 	}
-	if _, err := transport.webBinaryLogin(c.config.Token); err != nil {
+	if _, err := transport.webBinaryLogin(credentials.Token); err != nil {
 		return c.sendVoiceAsFile(chatID, text, media, replyToMsgID, fmt.Errorf("web voice login: %w", err))
 	}
 	slot, err := transport.request(uint16(VIDEO_UPLOAD), map[string]interface{}{

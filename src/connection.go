@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"sync"
 	"time"
@@ -100,6 +101,12 @@ type Connection struct {
 	stopCh              chan struct{}
 	stopOnce            sync.Once
 	writeMu             sync.Mutex
+	receiverDone        chan struct{}
+	shutdown            chan struct{}
+	shutdownOnce        sync.Once
+	credentialsMu       sync.RWMutex
+	token               string
+	deviceID            string
 
 	mu sync.RWMutex
 }
@@ -113,6 +120,9 @@ func NewConnection(config *Config, client ClientHandler) *Connection {
 		messageQueue:    make(chan WebSocketPayload, 1000),
 		responseFutures: make(map[int]chan WebSocketPayload),
 		currentDelay:    defaultReconnectDelay,
+		shutdown:        make(chan struct{}),
+		token:           config.Token,
+		deviceID:        config.DeviceID,
 		maxBackoffDelay: maxReconnectDelay,
 	}
 }
@@ -123,9 +133,60 @@ func (c *Connection) closeStopCh() {
 	})
 }
 
+func (c *Connection) credentials() *Config {
+	c.credentialsMu.RLock()
+	defer c.credentialsMu.RUnlock()
+	return &Config{Token: c.token, DeviceID: c.deviceID, UserAgent: c.config.UserAgent}
+}
+
+func (c *Connection) waitForCredentials() bool {
+	delay := c.config.AuthRetryInterval
+	if delay <= 0 {
+		delay = DefaultAuthRetryInterval
+	}
+	Logf("MAX authorization will be retried in %v; update MAX_TOKEN in the .env file", delay)
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-c.shutdown:
+		return false
+	case <-timer.C:
+	}
+
+	token, deviceID, err := c.config.readMAXCredentials()
+	if err != nil {
+		Logf("%v", err)
+		return true
+	}
+	c.credentialsMu.Lock()
+	if token != "" {
+		c.token = token
+	}
+	if deviceID != "" {
+		c.deviceID = deviceID
+	}
+	c.credentialsMu.Unlock()
+	return true
+}
+
+func (c *Connection) disconnect() {
+	c.closeStopCh()
+	c.connected = false
+	c.conn.Close()
+}
+
 func (c *Connection) Connect() error {
+	select {
+	case <-c.shutdown:
+		return NewConnectionError("connection closed")
+	default:
+	}
 	if c.connected {
 		return nil
+	}
+
+	if c.receiverDone != nil {
+		<-c.receiverDone
 	}
 
 	if c.config.UserAgent.UserAgent == "" {
@@ -167,18 +228,20 @@ func (c *Connection) Connect() error {
 	if err != nil {
 		return NewConnectionError("failed to connect: " + err.Error())
 	}
+	conn.SetReadLimit(mobileFrameHeader + maxMAXFrameBody)
 
 	c.conn = conn
 	c.connected = true
 	c.reconnectAttempts = 0
 	c.currentDelay = defaultReconnectDelay
 
-	c.requestBuilder = NewRequestBuilder(c.config)
+	c.requestBuilder = NewRequestBuilder(c.credentials())
 
 	c.stopCh = make(chan struct{})
 	c.stopOnce = sync.Once{}
 
-	go c.receiveMessages(c.stopCh)
+	c.receiverDone = make(chan struct{})
+	go c.receiveMessages(conn, c.stopCh)
 
 	if err := c.sendInit(); err != nil {
 		c.closeStopCh()
@@ -194,12 +257,7 @@ func (c *Connection) Connect() error {
 }
 
 func (c *Connection) sendInit() error {
-	initData := c.requestBuilder.Init()
-	if err := c.send(initData); err != nil {
-		return err
-	}
-
-	response, err := c.receiveWithTimeout(10 * time.Second)
+	response, err := c.sendAndReceive(c.requestBuilder.Init(), 10*time.Second)
 	if err != nil {
 		return err
 	}
@@ -211,20 +269,6 @@ func (c *Connection) sendInit() error {
 	}
 
 	return nil
-}
-
-func (c *Connection) receiveWithTimeout(timeout time.Duration) (WebSocketPayload, error) {
-	select {
-	case payload, ok := <-c.messageQueue:
-		if !ok {
-			return nil, NewConnectionError("message queue closed")
-		}
-		return payload, nil
-	case <-c.stopCh:
-		return nil, NewConnectionError("receiver stopped")
-	case <-time.After(timeout):
-		return nil, NewTimeoutError("receive timeout")
-	}
 }
 
 func (c *Connection) Authenticate(chatsCount int) (WebSocketPayload, error) {
@@ -347,7 +391,8 @@ func (c *Connection) startPing(stopCh <-chan struct{}) {
 	}()
 }
 
-func (c *Connection) receiveMessages(stopCh <-chan struct{}) {
+func (c *Connection) receiveMessages(conn *websocket.Conn, stopCh <-chan struct{}) {
+	defer close(c.receiverDone)
 	defer c.closeStopCh()
 	defer func() {
 		if r := recover(); r != nil {
@@ -360,11 +405,26 @@ func (c *Connection) receiveMessages(stopCh <-chan struct{}) {
 	}()
 
 	for {
-		messageType, message, err := c.conn.ReadMessage()
+		messageType, reader, err := conn.NextReader()
+		var message []byte
+		if err == nil && messageType == websocket.BinaryMessage {
+			// The WebSocket read limit applies before WebSocket decompression.
+			const maxFrame = mobileFrameHeader + maxMAXFrameBody
+			message, err = io.ReadAll(io.LimitReader(reader, maxFrame+1))
+			if err == nil && len(message) > maxFrame {
+				err = fmt.Errorf("decompressed MAX WebSocket frame exceeds %d-byte limit (%s)", maxFrame, binaryFrameSummary(message))
+			}
+		}
 		if err != nil {
+			select {
+			case <-stopCh:
+				return
+			default:
+			}
 			if c.connected {
 				Logf("WebSocket read error: %v", err)
 				c.connected = false
+				conn.Close()
 				go c.HandleReconnect("WebSocket connection closed")
 			}
 			return
@@ -397,6 +457,10 @@ func (c *Connection) receiveMessages(stopCh <-chan struct{}) {
 		c.lastPongTime = time.Now()
 		c.mu.Unlock()
 
+		if cmd, _ := parseInt(payload["cmd"]); cmd == 0 {
+			c.acknowledge(payload)
+		}
+
 		if seq, ok := parseInt(payload["seq"]); ok && c.isResponse(payload) {
 			c.mu.Lock()
 			if future, exists := c.responseFutures[seq]; exists {
@@ -419,6 +483,30 @@ func (c *Connection) receiveMessages(stopCh <-chan struct{}) {
 	}
 }
 
+func (c *Connection) acknowledge(payload WebSocketPayload) {
+	opcode, _ := parseInt(payload["opcode"])
+	var body interface{}
+	switch Opcode(opcode) {
+	case PING:
+	case ON_MESSAGE:
+		data, _ := payload["payload"].(map[string]interface{})
+		message, _ := data["message"].(map[string]interface{})
+		chatID, messageID := ParseID(data["chatId"]), ParseID(message["id"])
+		if chatID == 0 || messageID == 0 {
+			return
+		}
+		body = struct {
+			ChatID    maxInteger `msgpack:"chatId"`
+			MessageID maxInteger `msgpack:"messageId"`
+		}{maxInteger(chatID), maxInteger(messageID)}
+	default:
+		return
+	}
+	if err := c.send(WebSocketPayload{"cmd": 1, "seq": payload["seq"], "opcode": opcode, "payload": body}); err != nil {
+		Logf("Failed to acknowledge MAX opcode %d: %v", opcode, err)
+	}
+}
+
 func isShortMessageNotification(frame []byte) bool {
 	return len(frame) >= mobileFrameHeader &&
 		binary.BigEndian.Uint16(frame[4:6]) == uint16(ON_MESSAGE+1) &&
@@ -435,7 +523,7 @@ func (c *Connection) send(payload WebSocketPayload) error {
 		return NewConnectionError("WebSocket not connected")
 	}
 
-	data, err := buildWebSocketFrame(c.config, payload)
+	data, err := buildWebSocketFrame(c.requestBuilder.config, payload)
 	if err != nil {
 		return err
 	}
@@ -483,8 +571,13 @@ func binaryFrameSummary(frame []byte) string {
 	if len(frame) < mobileFrameHeader {
 		return fmt.Sprintf("bytes=%d", len(frame))
 	}
-	return fmt.Sprintf("cmd=%d seq=%d opcode=%d flags=%d body=%d",
-		frame[1], binary.BigEndian.Uint16(frame[2:4]), binary.BigEndian.Uint16(frame[4:6]), frame[6], len(frame)-mobileFrameHeader)
+	return maxFrameSummary(frame[:mobileFrameHeader], len(frame)-mobileFrameHeader)
+}
+
+func maxFrameSummary(header []byte, bodySize int) string {
+	return fmt.Sprintf("cmd=%d seq=%d opcode=%d flags=0x%02x body=%d declared=%d",
+		header[1], binary.BigEndian.Uint16(header[2:4]), binary.BigEndian.Uint16(header[4:6]), header[6], bodySize,
+		int(header[7])<<16|int(header[8])<<8|int(header[9]))
 }
 
 // buildWebSocketFrame encodes the protocol used by the current MAX web
@@ -498,6 +591,11 @@ func buildWebSocketFrame(config *Config, request WebSocketPayload) ([]byte, erro
 	opcode, ok := parseInt(request["opcode"])
 	if !ok {
 		return nil, NewConnectionError("WebSocket request missing opcode")
+	}
+
+	cmd, _ := parseInt(request["cmd"])
+	if cmd == 1 {
+		return buildWebSocketAcknowledgement(uint16(seq), uint16(opcode), request["payload"])
 	}
 
 	var body interface{}
@@ -524,6 +622,22 @@ func buildWebSocketFrame(config *Config, request WebSocketPayload) ([]byte, erro
 	}
 
 	return buildMobileRequestFrame(uint16(seq), uint16(opcode), body, 2, nil)
+}
+
+func buildWebSocketAcknowledgement(seq, opcode uint16, payload interface{}) ([]byte, error) {
+	if payload == nil {
+		frame := make([]byte, mobileFrameHeader)
+		frame[0], frame[1] = 0x0a, 1
+		binary.BigEndian.PutUint16(frame[2:4], seq)
+		binary.BigEndian.PutUint16(frame[4:6], opcode)
+		return frame, nil
+	}
+	frame, err := buildMobileRequestFrame(seq, opcode, payload, 0, nil)
+	if err != nil {
+		return nil, err
+	}
+	frame[1] = 1
+	return frame, nil
 }
 
 // decodeWebSocketFrame converts a MAX binary WebSocket response into the
@@ -634,6 +748,11 @@ func (c *Connection) HandleReconnect(reason string) {
 
 	c.performingReconnect = true
 	c.reconnectLock.Unlock()
+	defer func() {
+		c.reconnectLock.Lock()
+		c.performingReconnect = false
+		c.reconnectLock.Unlock()
+	}()
 
 	c.mu.Lock()
 	for seq, ch := range c.responseFutures {
@@ -673,6 +792,11 @@ func (c *Connection) HandleReconnect(reason string) {
 
 	for {
 		if err := c.Connect(); err != nil {
+			select {
+			case <-c.shutdown:
+				return
+			default:
+			}
 			Logf("Reconnect failed: %v, retrying...", err)
 			retryDelay := time.Duration(float64(c.currentDelay) * 1.5)
 			time.Sleep(retryDelay)
@@ -683,12 +807,14 @@ func (c *Connection) HandleReconnect(reason string) {
 			response, err := c.Authenticate(40)
 			if err != nil {
 				Logf("Authentication after reconnect failed: %v", err)
-				c.closeStopCh()
-				if c.conn != nil {
-					c.conn.Close()
+				c.disconnect()
+				if IsAuthenticationError(err) {
+					if !c.waitForCredentials() {
+						return
+					}
+				} else {
+					time.Sleep(2 * time.Second)
 				}
-				c.connected = false
-				time.Sleep(2 * time.Second)
 				continue
 			}
 
@@ -706,12 +832,8 @@ func (c *Connection) HandleReconnect(reason string) {
 			}
 		}
 
-		break
+		return
 	}
-
-	c.reconnectLock.Lock()
-	c.performingReconnect = false
-	c.reconnectLock.Unlock()
 }
 
 func castToMapArray(arr []interface{}) []map[string]interface{} {
@@ -725,6 +847,7 @@ func castToMapArray(arr []interface{}) []map[string]interface{} {
 }
 
 func (c *Connection) Close() {
+	c.shutdownOnce.Do(func() { close(c.shutdown) })
 	c.reconnectLock.Lock()
 	c.manualStop = true
 	c.reconnectLock.Unlock()

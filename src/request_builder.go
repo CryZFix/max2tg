@@ -144,11 +144,14 @@ func (rb *RequestBuilder) DeleteMessage(chatID int, messageID int64) WebSocketPa
 	return rb.buildBaseRequest(DELETE_MESSAGE, payload)
 }
 
-func (rb *RequestBuilder) GetVideoLink(videoID, chatID, messageID int) WebSocketPayload {
+func (rb *RequestBuilder) GetVideoLink(videoID int, token string, chatID, messageID int) WebSocketPayload {
 	payload := map[string]interface{}{
 		"videoId":   videoID,
 		"chatId":    chatID,
 		"messageId": messageID,
+	}
+	if token != "" {
+		payload["token"] = token
 	}
 	return rb.buildBaseRequest(GET_VIDEO, payload)
 }

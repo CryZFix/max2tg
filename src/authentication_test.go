@@ -1,8 +1,11 @@
 package src
 
 import (
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestAuthenticationErrorFromMAXPayload(t *testing.T) {
@@ -48,5 +51,23 @@ func TestAuthenticationFailureIsReportedOnceUntilReset(t *testing.T) {
 	client.ReportAuthenticationFailure(NewAuthenticationError("login.token", "expired"))
 	if calls.Load() != 2 {
 		t.Fatalf("calls %d after reset, want 2", calls.Load())
+	}
+}
+
+func TestCredentialsReloadFromEnvFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ".env")
+	if err := os.WriteFile(path, []byte("MAX_TOKEN=new-token\nMAX_DEVICE_ID=new-device\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MAX_TOKEN", "old-token")
+	connection := NewConnection(&Config{
+		EnvPath: path, Token: "old-token", DeviceID: "old-device", AuthRetryInterval: time.Nanosecond,
+	}, nil)
+	if !connection.waitForCredentials() {
+		t.Fatal("credential retry unexpectedly canceled")
+	}
+	credentials := connection.credentials()
+	if credentials.Token != "new-token" || credentials.DeviceID != "new-device" {
+		t.Fatal("authorization retry did not pick up credentials from the file")
 	}
 }

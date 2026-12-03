@@ -3,7 +3,10 @@ package src
 import (
 	"encoding/binary"
 	"encoding/hex"
+	"strings"
 	"testing"
+
+	"github.com/pierrec/lz4/v4"
 )
 
 func TestBuildWebSocketFrameUsesBinaryWebProtocol(t *testing.T) {
@@ -84,6 +87,51 @@ func TestDecodeMAXIntegerExtension(t *testing.T) {
 	}
 }
 
+func TestDecodeMAXRejectsInvalidMessagePackSizes(t *testing.T) {
+	tests := []struct {
+		name string
+		hex  string
+		want string
+	}{
+		{"map", "dfffffffff", "collection length"},
+		{"nested array", "81a178ddffffffff", "collection length"},
+		{"binary", "81a178c6ffffffff", "scalar length"},
+		{"extension", "81a178c9ffffffff01", "scalar length"},
+		{"depth", "81a178" + strings.Repeat("91", maxMAXDepth) + "c0", "nesting"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body, err := hex.DecodeString(tt.hex)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := decodeMobilePayload(body, 0); err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("decodeMobilePayload error = %v, want %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestDecodeMAXSkipsInvalidMapInPrefix(t *testing.T) {
+	body := []byte{0xdf, 0xff, 0xff, 0xff, 0xff, 0x81, 0xa1, 'x', 0x01}
+	payload, err := decodeMobilePayload(body, 0)
+	if err != nil || payload["x"] != int8(1) {
+		t.Fatalf("decodeMobilePayload = %v, %v", payload, err)
+	}
+}
+
+func TestDecodeMAXRejectsOversizedLZ4Output(t *testing.T) {
+	body := make([]byte, maxMAXDecodedBody+1)
+	compressed := make([]byte, lz4.CompressBlockBound(len(body)))
+	n, err := lz4.CompressBlock(body, compressed, nil)
+	if err != nil || n == 0 {
+		t.Fatalf("compressing test payload: n=%d, err=%v", n, err)
+	}
+	if _, err := decodeMobilePayload(compressed[:n], 2); err == nil || !strings.Contains(err.Error(), "output exceeds") {
+		t.Fatalf("decodeMobilePayload error = %v, want an LZ4 size error", err)
+	}
+}
+
 func TestMessageIDRequestsUseIntegers(t *testing.T) {
 	builder := NewRequestBuilder(nil)
 	const messageID int64 = 117640012376257622
@@ -113,5 +161,24 @@ func TestMessageIDRequestsUseIntegers(t *testing.T) {
 				t.Fatalf("message ID has type/value %T/%v, want int64/%d", value, value, messageID)
 			}
 		})
+	}
+}
+
+func TestWebSocketAcknowledgementUsesServerSequence(t *testing.T) {
+	frame, err := buildWebSocketFrame(nil, WebSocketPayload{
+		"cmd": 1, "seq": 129, "opcode": int(PING), "payload": nil,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(frame) != mobileFrameHeader || frame[1] != 1 {
+		t.Fatalf("expected empty response frame, got %x", frame)
+	}
+	payload, err := decodeWebSocketFrame(frame)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if payload["seq"] != 129 || payload["opcode"] != int(PING) {
+		t.Fatalf("unexpected acknowledgement: %v", payload)
 	}
 }

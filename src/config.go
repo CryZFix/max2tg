@@ -42,7 +42,8 @@ const (
 	DefaultMediaDownloadMaxRetries = 5
 	DefaultMediaDownloadRetryDelay = 1 * time.Second
 
-	DefaultPingTimeout = 90 * time.Second
+	DefaultPingTimeout       = 90 * time.Second
+	DefaultAuthRetryInterval = 5 * time.Minute
 
 	DefaultUserAgent    = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 YaBrowser/26.8.3.1016 Safari/537.36"
 	DefaultLocale       = "ru"
@@ -110,6 +111,7 @@ var DefaultConfig = &Config{
 	MediaDownloadMaxRetries: DefaultMediaDownloadMaxRetries,
 	MediaDownloadRetryDelay: DefaultMediaDownloadRetryDelay,
 	PingTimeout:             DefaultPingTimeout,
+	AuthRetryInterval:       DefaultAuthRetryInterval,
 	VideoHeaders:            DefaultVideoHeaders,
 	AudioHeaders:            DefaultAudioHeaders,
 	UserAgent: &UserAgentConfig{
@@ -219,6 +221,18 @@ TG_DEBUG_USER_ID=your_telegram_user_id_for_debug_messages
 	}
 
 	return cfg, nil
+}
+
+func (c *Config) readMAXCredentials() (token, deviceID string, err error) {
+	path := c.EnvPath
+	if path == "" {
+		path = DefaultEnvPath
+	}
+	values, err := godotenv.Read(path)
+	if err != nil {
+		return "", "", fmt.Errorf("could not read MAX credentials from %s", path)
+	}
+	return strings.TrimSpace(values["MAX_TOKEN"]), strings.TrimSpace(values["MAX_DEVICE_ID"]), nil
 }
 
 func validateConfig(cfg *Config) error {
@@ -351,6 +365,10 @@ media_download_retry_delay: %s
 # RU: таймаут для ping WebSocket
 ping_timeout: %s
 
+# EN: Retry interval after MAX rejects the session
+# RU: Интервал повторной авторизации после отклонения сессии MAX
+auth_retry_interval: %s
+
 # EN: default Telegram group for auto-routing MAX chats without explicit routes
 #     each such chat will get its own forum topic created automatically
 # RU: группа Telegram по умолчанию для автоматической маршрутизации чатов MAX без явных маршрутов
@@ -456,6 +474,7 @@ audio_headers: |
 		DefaultMaxRetries, DefaultBaseRetryDelay,
 		DefaultMediaDownloadMaxRetries, DefaultMediaDownloadRetryDelay,
 		DefaultPingTimeout,
+		DefaultAuthRetryInterval,
 		DefaultUserAgent,
 		DefaultLocale,
 		DefaultDeviceLocale,

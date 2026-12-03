@@ -20,6 +20,7 @@ type Client struct {
 	beforeReconnectHandlers []func(string)
 	afterReconnectHandlers  []func()
 	disconnectedHandlers    []func(string)
+	authRestoredHandlers    []func()
 	authFailureHandlers     []func(error)
 	authFailureReported     bool
 	startHandlers           []func()
@@ -121,10 +122,24 @@ func (c *Client) ReportAuthenticationFailure(err error) {
 	}
 }
 
+func (c *Client) OnAuthenticationRestored(handler func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.authRestoredHandlers = append(c.authRestoredHandlers, handler)
+}
+
 func (c *Client) ResetAuthenticationFailure() {
 	c.mu.Lock()
+	if !c.authFailureReported {
+		c.mu.Unlock()
+		return
+	}
 	c.authFailureReported = false
+	handlers := append([]func(){}, c.authRestoredHandlers...)
 	c.mu.Unlock()
+	for _, handler := range handlers {
+		handler()
+	}
 }
 
 func (c *Client) OnStart(handler func()) {
@@ -212,6 +227,7 @@ func (c *Client) Connect() error {
 
 	response, err := c.connection.Authenticate(40)
 	if err != nil {
+		c.connection.disconnect()
 		return err
 	}
 
@@ -240,8 +256,14 @@ func (c *Client) Start() error {
 		return nil
 	}
 
-	if err := c.Connect(); err != nil {
-		return err
+	for {
+		err := c.Connect()
+		if err == nil {
+			break
+		}
+		if !IsAuthenticationError(err) || !c.connection.waitForCredentials() {
+			return err
+		}
 	}
 
 	c.running = true
@@ -281,8 +303,13 @@ func (c *Client) runEventLoop() {
 			continue
 		}
 
-		if opcode, ok := parseInt(payload["opcode"]); ok && opcode == int(ON_MESSAGE) {
-			go c.handleMessage(payload)
+		if opcode, ok := parseInt(payload["opcode"]); ok {
+			switch opcode {
+			case int(ON_MESSAGE):
+				go c.handleMessage(payload)
+			case int(ON_MESSAGE + 1):
+				go c.handleCompactMessage(payload)
+			}
 		}
 	}
 }
@@ -324,6 +351,45 @@ func (c *Client) handleMessage(messageData map[string]interface{}) {
 			handler(msg)
 		}
 	}
+}
+
+// handleCompactMessage resolves a binary notification which contains a
+// message but omits its chatId. Message IDs are globally unique, so probing
+// the authenticated chat list restores the ordinary event envelope.
+func (c *Client) handleCompactMessage(notification WebSocketPayload) {
+	body, ok := notification["payload"].(map[string]interface{})
+	if !ok {
+		return
+	}
+	messageID := ParseID(body["id"])
+	if messageID == 0 {
+		Logf("Received compact MAX message notification without a message ID")
+		return
+	}
+
+	for _, chat := range c.GetChats() {
+		request := c.connection.GetRequestBuilder().GetMessage(chat.ID, int64(messageID))
+		response, err := c.connection.sendAndReceive(request, 5*time.Second)
+		if err != nil {
+			continue
+		}
+		payload, err := responsePayload(response, GET_MESSAGE)
+		if err != nil {
+			continue
+		}
+		messages, ok := payload["messages"].([]interface{})
+		if !ok || len(messages) != 1 {
+			continue
+		}
+		message, ok := messages[0].(map[string]interface{})
+		if !ok || ParseID(message["id"]) != messageID {
+			continue
+		}
+
+		c.handleMessage(WebSocketPayload{"payload": map[string]interface{}{"chatId": chat.ID, "message": message}})
+		return
+	}
+	Logf("Could not resolve compact MAX message notification %d to a chat", messageID)
 }
 
 const localCIDTTL = 5 * time.Minute
@@ -394,7 +460,7 @@ func (c *Client) GetMe() *Me {
 func (c *Client) GetChats() []Chat {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.chats
+	return append([]Chat(nil), c.chats...)
 }
 
 func (c *Client) GetChat(chatID int) *Chat {
@@ -546,7 +612,7 @@ func (c *Client) GetVideoLink(videoAttachment Attachment, message Message) (stri
 	if !c.connection.IsConnected() {
 		return "", NewConnectionError("WebSocket not connected")
 	}
-	reqData := c.connection.GetRequestBuilder().GetVideoLink(videoAttachment.VideoID, message.ChatID, message.ID)
+	reqData := c.connection.GetRequestBuilder().GetVideoLink(videoAttachment.VideoID, videoAttachment.Token, message.ChatID, message.ID)
 	response, err := c.connection.sendAndReceive(reqData, 10*time.Second)
 	if err != nil {
 		return "", err

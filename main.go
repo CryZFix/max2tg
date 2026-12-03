@@ -848,12 +848,21 @@ func main() {
 		if cfg.TGDebugUserID == 0 {
 			return
 		}
-		message := "MAX authorization failed. Update MAX_TOKEN and restart the service."
+		message := "MAX authorization failed. Update MAX_TOKEN in the .env file to restore the session automatically."
 		if authErr, ok := err.(*src.AuthenticationError); ok && authErr.Code != "" {
-			message = fmt.Sprintf("MAX authorization failed (%s). Update MAX_TOKEN and restart the service.", authErr.Code)
+			message = fmt.Sprintf("MAX authorization failed (%s). Update MAX_TOKEN in the .env file to restore the session automatically.", authErr.Code)
 		}
 		if sendErr := telegramSender.SendDebugMessage(message, cfg.TGDebugUserID); sendErr != nil {
 			src.Logf("Failed to send authorization debug message: %v", sendErr)
+		}
+	})
+
+	client.OnAuthenticationRestored(func() {
+		src.Logf("MAX session restored")
+		if cfg.TGDebugUserID != 0 {
+			if err := telegramSender.SendDebugMessage("MAX session restored!", cfg.TGDebugUserID); err != nil {
+				src.Logf("Failed to send authorization recovery debug message: %v", err)
+			}
 		}
 	})
 
