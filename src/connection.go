@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -21,6 +23,10 @@ const (
 	websocketHandshakeTimeout = 10 * time.Second
 	websocketWriteTimeout     = 10 * time.Second
 	websocketIPDialTimeout    = 3 * time.Second
+	maxWebSocketSequence      = math.MaxUint16
+	sequenceDrainTimeout      = 10 * time.Second
+	sequenceDrainPollInterval = 10 * time.Millisecond
+	sequenceRolloverReason    = "MAX WebSocket sequence limit reached"
 )
 
 // dialWebSocketHost resolves the WebSocket hostname and tries every returned
@@ -86,7 +92,7 @@ type Connection struct {
 	config              *Config
 	client              ClientHandler
 	conn                *websocket.Conn
-	connected           bool
+	connected           atomic.Bool
 	requestBuilder      *RequestBuilder
 	messageQueue        chan WebSocketPayload
 	responseFutures     map[int]chan WebSocketPayload
@@ -101,6 +107,7 @@ type Connection struct {
 	stopCh              chan struct{}
 	stopOnce            sync.Once
 	writeMu             sync.Mutex
+	sequenceRollover    bool
 	receiverDone        chan struct{}
 	shutdown            chan struct{}
 	shutdownOnce        sync.Once
@@ -115,7 +122,6 @@ func NewConnection(config *Config, client ClientHandler) *Connection {
 	return &Connection{
 		config:          config,
 		client:          client,
-		connected:       false,
 		requestBuilder:  NewRequestBuilder(config),
 		messageQueue:    make(chan WebSocketPayload, 1000),
 		responseFutures: make(map[int]chan WebSocketPayload),
@@ -171,7 +177,7 @@ func (c *Connection) waitForCredentials() bool {
 
 func (c *Connection) disconnect() {
 	c.closeStopCh()
-	c.connected = false
+	c.connected.Store(false)
 	c.conn.Close()
 }
 
@@ -181,7 +187,7 @@ func (c *Connection) Connect() error {
 		return NewConnectionError("connection closed")
 	default:
 	}
-	if c.connected {
+	if c.connected.Load() {
 		return nil
 	}
 
@@ -234,23 +240,30 @@ func (c *Connection) Connect() error {
 	}
 	conn.SetReadLimit(mobileFrameHeader + maxMAXFrameBody)
 
+	c.writeMu.Lock()
+	select {
+	case <-c.shutdown:
+		c.writeMu.Unlock()
+		conn.Close()
+		return NewConnectionError("connection closed")
+	default:
+	}
 	c.conn = conn
-	c.connected = true
+	c.sequenceRollover = false
 	c.reconnectAttempts = 0
 	c.currentDelay = defaultReconnectDelay
-
 	c.requestBuilder = NewRequestBuilder(c.credentials())
-
 	c.stopCh = make(chan struct{})
 	c.stopOnce = sync.Once{}
-
 	c.receiverDone = make(chan struct{})
+	c.connected.Store(true)
+	c.writeMu.Unlock()
 	go c.receiveMessages(conn, c.stopCh)
 
 	if err := c.sendInit(); err != nil {
 		c.closeStopCh()
 		conn.Close()
-		c.connected = false
+		c.connected.Store(false)
 		return err
 	}
 
@@ -261,7 +274,7 @@ func (c *Connection) Connect() error {
 }
 
 func (c *Connection) sendInit() error {
-	response, err := c.sendAndReceive(c.requestBuilder.Init(), 10*time.Second)
+	response, err := c.sendAndReceive(c.GetRequestBuilder().Init(), 10*time.Second)
 	if err != nil {
 		return err
 	}
@@ -276,11 +289,11 @@ func (c *Connection) sendInit() error {
 }
 
 func (c *Connection) Authenticate(chatsCount int) (WebSocketPayload, error) {
-	if !c.connected {
+	if !c.connected.Load() {
 		return nil, NewConnectionError("WebSocket not connected")
 	}
 
-	authData := c.requestBuilder.Authenticate(chatsCount)
+	authData := c.GetRequestBuilder().Authenticate(chatsCount)
 	response, err := c.sendAndReceive(authData, 10*time.Second)
 	if err != nil {
 		return nil, err
@@ -367,7 +380,7 @@ func (c *Connection) startPing(stopCh <-chan struct{}) {
 			case <-stopCh:
 				return
 			case <-ticker.C:
-				if !c.connected {
+				if !c.connected.Load() {
 					return
 				}
 
@@ -376,8 +389,10 @@ func (c *Connection) startPing(stopCh <-chan struct{}) {
 				c.mu.RUnlock()
 
 				if time.Since(lastPong) > c.config.PingTimeout {
+					if !c.connected.CompareAndSwap(true, false) {
+						return
+					}
 					Logf("Ping timeout: server did not respond for %v, initiating reconnect", time.Since(lastPong).Round(time.Second))
-					c.connected = false
 					if c.conn != nil {
 						c.conn.Close()
 					}
@@ -385,9 +400,11 @@ func (c *Connection) startPing(stopCh <-chan struct{}) {
 					return
 				}
 
-				pingData := c.requestBuilder.Ping()
+				pingData := c.GetRequestBuilder().Ping()
 				if err := c.send(pingData); err != nil {
-					Logf("Ping failed: %v", err)
+					if err != errWebSocketSequenceRollover {
+						Logf("Ping failed: %v", err)
+					}
 					return
 				}
 			}
@@ -401,8 +418,7 @@ func (c *Connection) receiveMessages(conn *websocket.Conn, stopCh <-chan struct{
 	defer func() {
 		if r := recover(); r != nil {
 			Logf("PANIC in receiveMessages: %v", r)
-			if c.connected {
-				c.connected = false
+			if c.connected.CompareAndSwap(true, false) {
 				go c.HandleReconnect(fmt.Sprintf("panic in receiveMessages: %v", r))
 			}
 		}
@@ -425,11 +441,18 @@ func (c *Connection) receiveMessages(conn *websocket.Conn, stopCh <-chan struct{
 				return
 			default:
 			}
-			if c.connected {
-				Logf("WebSocket read error: %v", err)
-				c.connected = false
+			if c.connected.CompareAndSwap(true, false) {
 				conn.Close()
-				go c.HandleReconnect("WebSocket connection closed")
+				reason := "WebSocket connection closed"
+				c.writeMu.Lock()
+				rollover := c.sequenceRollover
+				c.writeMu.Unlock()
+				if rollover {
+					reason = sequenceRolloverReason
+				} else {
+					Logf("WebSocket read error: %v", err)
+				}
+				go c.HandleReconnect(reason)
 			}
 			return
 		}
@@ -522,36 +545,122 @@ func (c *Connection) isResponse(payload WebSocketPayload) bool {
 	return ok && (cmd == 1 || cmd == 3)
 }
 
+var errWebSocketSequenceRollover = NewConnectionError("MAX WebSocket is reconnecting at the sequence limit")
+
 func (c *Connection) send(payload WebSocketPayload) error {
-	if !c.connected {
+	return c.sendWithResponse(payload, nil)
+}
+
+func (c *Connection) sendWithResponse(payload WebSocketPayload, response chan WebSocketPayload) error {
+	if err := c.writeFrame(payload, response); err != nil {
+		return err
+	}
+	if c.client != nil {
+		for _, handler := range c.client.GetToWebSocketHandlers() {
+			handler(formatWebSocketPayload(payload))
+		}
+	}
+	return nil
+}
+
+func (c *Connection) writeFrame(payload WebSocketPayload, response chan WebSocketPayload) error {
+	seq, ok := parseInt(payload["seq"])
+	if !ok {
+		return NewConnectionError("WebSocket request missing sequence number")
+	}
+	cmd, _ := parseInt(payload["cmd"])
+
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+
+	if !c.connected.Load() {
 		return NewConnectionError("WebSocket not connected")
+	}
+	if owner, ok := payload[requestBuilderKey].(*RequestBuilder); ok && owner != c.requestBuilder {
+		return NewConnectionError("WebSocket request belongs to a previous connection")
+	}
+	if cmd == 0 && (c.sequenceRollover || seq > maxWebSocketSequence) {
+		c.startSequenceRollover()
+		return errWebSocketSequenceRollover
 	}
 
 	data, err := buildWebSocketFrame(c.requestBuilder.config, payload)
 	if err != nil {
 		return err
 	}
-
-	loggedPayload := formatWebSocketLog(payload)
-	Logf("↑ %s", loggedPayload)
-
-	if c.client != nil {
-		for _, handler := range c.client.GetToWebSocketHandlers() {
-			handler(formatWebSocketPayload(payload))
-		}
+	lastRequest := cmd == 0 && seq == maxWebSocketSequence
+	if lastRequest && response == nil {
+		// Heartbeats and other one-way callers can still receive a server reply.
+		response = make(chan WebSocketPayload, 1)
+	}
+	if response != nil {
+		c.mu.Lock()
+		c.responseFutures[seq] = response
+		c.mu.Unlock()
 	}
 
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
+	Logf("↑ %s", formatWebSocketLog(payload))
 	c.conn.SetWriteDeadline(time.Now().Add(websocketWriteTimeout))
-	if err := c.conn.WriteMessage(websocket.BinaryMessage, data); err != nil {
+	err = c.conn.WriteMessage(websocket.BinaryMessage, data)
+	if err != nil && response != nil {
+		c.mu.Lock()
+		delete(c.responseFutures, seq)
+		c.mu.Unlock()
+	}
+	if lastRequest {
+		c.startSequenceRollover()
+	}
+	if err != nil {
 		return NewConnectionError("failed to send: " + err.Error())
 	}
-
 	return nil
 }
 
+// startSequenceRollover is called with writeMu held. It prevents further
+// client requests while the old socket can still receive replies and send ACKs.
+func (c *Connection) startSequenceRollover() {
+	if c.sequenceRollover {
+		return
+	}
+	c.sequenceRollover = true
+	go c.drainSequenceReplies(c.conn, c.stopCh)
+}
+
+func (c *Connection) drainSequenceReplies(conn *websocket.Conn, stopCh <-chan struct{}) {
+	deadline := time.NewTimer(sequenceDrainTimeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(sequenceDrainPollInterval)
+	defer ticker.Stop()
+
+	for {
+		c.mu.RLock()
+		pending := len(c.responseFutures)
+		c.mu.RUnlock()
+		if pending == 0 {
+			conn.Close()
+			return
+		}
+		select {
+		case <-stopCh:
+			return
+		case <-deadline.C:
+			conn.Close()
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
 func formatWebSocketPayload(payload WebSocketPayload) string {
+	if _, ok := payload[requestBuilderKey]; ok {
+		wirePayload := make(WebSocketPayload, len(payload)-1)
+		for key, value := range payload {
+			if key != requestBuilderKey {
+				wirePayload[key] = value
+			}
+		}
+		payload = wirePayload
+	}
 	encoded, err := json.Marshal(payload)
 	if err != nil {
 		return "<unavailable>"
@@ -562,7 +671,9 @@ func formatWebSocketPayload(payload WebSocketPayload) string {
 func formatWebSocketLog(payload WebSocketPayload) string {
 	redacted := make(map[string]interface{}, len(payload))
 	for key, value := range payload {
-		redacted[key] = redactMobileDebugValue(value, key)
+		if key != requestBuilderKey {
+			redacted[key] = redactMobileDebugValue(value, key)
+		}
 	}
 	encoded, err := json.Marshal(redacted)
 	if err != nil {
@@ -591,6 +702,9 @@ func buildWebSocketFrame(config *Config, request WebSocketPayload) ([]byte, erro
 	seq, ok := parseInt(request["seq"])
 	if !ok {
 		return nil, NewConnectionError("WebSocket request missing sequence number")
+	}
+	if seq < 0 || seq > maxWebSocketSequence {
+		return nil, NewConnectionError(fmt.Sprintf("WebSocket sequence %d outside the 16-bit range", seq))
 	}
 	opcode, ok := parseInt(request["opcode"])
 	if !ok {
@@ -683,28 +797,20 @@ func decodeWebSocketFrame(frame []byte) (WebSocketPayload, error) {
 }
 
 func (c *Connection) sendAndReceive(payload WebSocketPayload, timeout time.Duration) (WebSocketPayload, error) {
-	if !c.connected {
-		return nil, NewConnectionError("WebSocket not connected")
-	}
-
-	seqRaw, ok := payload["seq"]
+	seq, ok := parseInt(payload["seq"])
 	if !ok {
-		return nil, NewConnectionError("payload missing seq field")
-	}
-	seq, ok := seqRaw.(int)
-	if !ok {
-		return nil, NewConnectionError(fmt.Sprintf("payload seq has unexpected type %T", seqRaw))
+		return nil, NewConnectionError("WebSocket request missing sequence number")
 	}
 	responseChan := make(chan WebSocketPayload, 1)
-
-	c.mu.Lock()
-	c.responseFutures[seq] = responseChan
-	c.mu.Unlock()
-
-	if err := c.send(payload); err != nil {
+	defer func() {
 		c.mu.Lock()
-		delete(c.responseFutures, seq)
+		if c.responseFutures[seq] == responseChan {
+			delete(c.responseFutures, seq)
+		}
 		c.mu.Unlock()
+	}()
+
+	if err := c.sendWithResponse(payload, responseChan); err != nil {
 		return nil, err
 	}
 
@@ -715,9 +821,6 @@ func (c *Connection) sendAndReceive(payload WebSocketPayload, timeout time.Durat
 		}
 		return response, nil
 	case <-time.After(timeout):
-		c.mu.Lock()
-		delete(c.responseFutures, seq)
-		c.mu.Unlock()
 		return nil, NewTimeoutError("request timeout")
 	}
 }
@@ -739,7 +842,7 @@ func (c *Connection) HandleReconnect(reason string) {
 
 	if c.manualStop {
 		c.manualStop = false
-		c.connected = false
+		c.connected.Store(false)
 		c.reconnectLock.Unlock()
 		return
 	}
@@ -792,7 +895,7 @@ func (c *Connection) HandleReconnect(reason string) {
 	if c.conn != nil {
 		c.conn.Close()
 	}
-	c.connected = false
+	c.connected.Store(false)
 
 	for {
 		if err := c.Connect(); err != nil {
@@ -860,11 +963,13 @@ func (c *Connection) Close() {
 		c.closeStopCh()
 	}
 
-	if c.conn != nil && c.connected {
+	c.writeMu.Lock()
+	if c.conn != nil && c.connected.Load() {
 		c.conn.Close()
 	}
-	c.connected = false
+	c.connected.Store(false)
 	c.requestBuilder = NewRequestBuilder(c.config)
+	c.writeMu.Unlock()
 
 	if c.pingTicker != nil {
 		c.pingTicker.Stop()
@@ -889,7 +994,7 @@ func (c *Connection) Close() {
 }
 
 func (c *Connection) IsConnected() bool {
-	return c.connected
+	return c.connected.Load()
 }
 
 func (c *Connection) IsReconnecting() bool {
@@ -899,5 +1004,7 @@ func (c *Connection) IsReconnecting() bool {
 }
 
 func (c *Connection) GetRequestBuilder() *RequestBuilder {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
 	return c.requestBuilder
 }

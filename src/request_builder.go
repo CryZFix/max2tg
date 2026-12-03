@@ -6,6 +6,9 @@ import (
 	"time"
 )
 
+// requestBuilderKey associates a queued request with its WebSocket session.
+const requestBuilderKey = "_requestBuilder"
+
 type RequestBuilder struct {
 	config  *Config
 	version int
@@ -25,11 +28,12 @@ func (rb *RequestBuilder) buildBaseRequest(opcode Opcode, payload interface{}) W
 	rb.mu.Lock()
 	defer rb.mu.Unlock()
 	request := WebSocketPayload{
-		"ver":     rb.version,
-		"cmd":     0,
-		"seq":     rb.seq,
-		"opcode":  int(opcode),
-		"payload": payload,
+		"ver":             rb.version,
+		"cmd":             0,
+		"seq":             rb.seq,
+		"opcode":          int(opcode),
+		"payload":         payload,
+		requestBuilderKey: rb,
 	}
 	rb.seq++
 	return request

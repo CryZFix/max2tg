@@ -48,7 +48,7 @@ func TestWebClientSyncRequestFrames(t *testing.T) {
 
 func TestWebClientEmulationDisabledByDefault(t *testing.T) {
 	client := NewClient(&Config{})
-	client.connection.connected = true
+	client.connection.connected.Store(true)
 	client.EmulateWebClient()
 	client.OpenChat(-100)
 
