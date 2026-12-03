@@ -994,6 +994,9 @@ func (s *TelegramSender) EnsureTopicExists(maxChatID int, chatTitle string) (int
 		return route.TelegramTopicID, nil
 	}
 
+	if s.config.Formatter != nil {
+		chatTitle = s.config.Formatter.TopicTitle(chatTitle, maxChatID)
+	}
 	topicID, err := s.CreateForumTopic(chatTitle)
 	if err != nil {
 		Logf("Failed to create forum topic for chat %d: %v", maxChatID, err)

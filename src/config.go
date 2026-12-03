@@ -216,6 +216,12 @@ TG_DEBUG_USER_ID=your_telegram_user_id_for_debug_messages
 		cfg.TelegramPhotoLimitMB = DefaultTelegramPhotoLimitMB
 	}
 
+	formatter, err := NewFormatter(&cfg.MessageFormat, cfg.GetTimezone())
+	if err != nil {
+		return nil, err
+	}
+	cfg.Formatter = formatter
+
 	if err := ensureDirs(cfg); err != nil {
 		return nil, fmt.Errorf("failed to create directories: %w", err)
 	}
@@ -418,7 +424,12 @@ proxy:
     username: "proxyuser"
     password: "proxypass"
 
+# EN: Go templates for Telegram messages, events, and topic titles
+# RU: Шаблоны Go для сообщений Telegram, событий и заголовков тем
+message_format: {}
+
 user_agent:
+  auto_update: true
   user_agent: "%s"
   locale: "%s"
   device_locale: "%s"

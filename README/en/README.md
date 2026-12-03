@@ -352,6 +352,108 @@ download_cleanup_interval: 1h
 
 Files downloaded less than 10 minutes ago are never deleted, so media that is being sent to Telegram right now is not removed.
 
+### Message format
+
+The look of every message the bot sends to Telegram is configured in the `message_format` section. Templates use the [Go text/template](https://pkg.go.dev/text/template) syntax and the result is sent to Telegram with HTML markup, so you can use `<b>`, `<i>`, `<u>`, `<s>`, `<code>`, `<blockquote>` and `<a href="...">` links. The defaults reproduce the format of previous versions. If a field is missing or empty, its default value is used.
+
+```yaml
+message_format:
+  # Date and time format (Go layout: 02 — day, 01 — month, 2006 — year, 15 — hours, 04 — minutes, 05 — seconds)
+  time_format: "02.01.2006 15:04:05"
+
+  # Separators of user lists in system events ("Ivan, Peter and Anna")
+  list_separator: ', '
+  list_last_separator: ' и '
+
+  # Regular message
+  message: |-
+    👤 • {{.Sender}}
+    🕐 • {{.Time}}{{if .Edited}}
+    ✏️ • [Редактировано {{.EditTime}}]{{end}}{{range .Notes}}
+    • {{.}}{{end}}{{if .Forwarded}}
+    • [Пересланное сообщение от {{.ForwardedFrom}}]{{end}}{{if .Deleted}}
+    🗑️ • [Удалено {{.DeleteTime}}]{{end}}
+
+    {{.Text}}
+
+  # System event
+  event: |-
+    🕐 • {{.Time}}
+
+    {{.Text}}
+
+  # Texts of system events
+  events:
+    join: '{{.User}} присоединился(-ась) к чату'
+    add: '{{.Actor}} добавил(-а) {{.Users}} в чат'
+    remove: '{{.Actor}} удалил(-а) {{.Users}} из чата'
+    leave: '{{.Actor}} покинул(-а) чат'
+    create: '{{.Actor}} создал(-а) новый чат'
+
+  # Note about a file that exceeds the Telegram size limit
+  file_too_large: '[Файл слишком много весит ({{.Size}})]'
+
+  # Title of automatically created topics
+  topic_title: '{{.Title}}'
+
+  # Debug messages (sent without markup)
+  debug:
+    disconnected: 'Disconnected: {{.Reason}}'
+    reconnected: 'Reconnected!'
+    session_expired: 'MAX authorization failed{{if .Error}} ({{.Error}}){{end}}. Update MAX_TOKEN in the .env file to restore the session automatically.'
+    session_restored: 'MAX session restored!'
+```
+
+**Variables of the `message` template:**
+
+| Variable | Description |
+|---|---|
+| `{{.Sender}}` | sender's name |
+| `{{.SenderID}}` | sender's ID in MAX |
+| `{{.ChatTitle}}` | MAX chat title (for private chats — the other person's name) |
+| `{{.ChatID}}` | chat ID in MAX |
+| `{{.MessageID}}` | message ID in MAX |
+| `{{.Time}}` | sending time in the `time_format` format |
+| `{{.Timestamp}}` | sending time as Unix time (seconds) |
+| `{{.Edited}}` / `{{.EditTime}}` | whether the message was edited and when |
+| `{{.Deleted}}` / `{{.DeleteTime}}` | whether the message was deleted and when (with `save_deleted: true`) |
+| `{{.Forwarded}}` / `{{.ForwardedFrom}}` | whether the message is forwarded and from whom |
+| `{{.Text}}` | message text (for forwarded messages — the text of the forwarded message) |
+| `{{.MessageText}}` | the message's own text |
+| `{{.ForwardedText}}` | text of the forwarded message |
+| `{{.Reply}}` | whether the message is a reply |
+| `{{.Attachments}}` | number of attachments |
+| `{{.Notes}}` | list of notes (e.g. about files that are too large) |
+
+The `event` template has `{{.Time}}`, `{{.Timestamp}}`, `{{.ChatTitle}}`, `{{.ChatID}}` and `{{.Text}}` — the event text from the `events` section. The `events` templates have `{{.Actor}}` (who performed the action), `{{.User}}` (the first participant), `{{.Users}}` (all participants joined with the separators) and `{{.Count}}` (number of participants). `file_too_large` has `{{.Size}}` and `{{.Bytes}}`, `topic_title` has `{{.Title}}` and `{{.ChatID}}`, `debug.disconnected` has `{{.Reason}}`, `debug.session_expired` has `{{.Error}}`.
+
+Besides the standard text/template features (`if`, `else`, `range`, `eq`, `printf` and so on), the functions `upper`, `lower`, `trim`, `replace "old" "new" .Text`, `join ", " .Notes` and `formatTime "15:04" .Timestamp` are available.
+
+Example of a compact format with the chat title and time without date:
+
+```yaml
+message_format:
+  message: |-
+    <b>{{.Sender}}</b> in "{{.ChatTitle}}" · {{formatTime "15:04" .Timestamp}}{{if .Edited}} · edited{{end}}{{if .Deleted}} · <s>deleted</s>{{end}}{{if .Forwarded}}
+    <i>Forwarded from {{.ForwardedFrom}}</i>{{end}}{{range .Notes}}
+    {{.}}{{end}}
+
+    {{.Text}}
+```
+
+If a template contains a syntax error, the bot reports it at startup and does not start.
+
+### MAX and browser versions
+
+On startup, `user_agent.auto_update` checks the MAX web version and refreshes the Yandex Browser and Chromium versions in a Yandex Browser user agent. The Chromium major version is estimated from the Chrome stable channel. The check uses the configured MAX proxy. If a lookup fails, the affected values stay as configured. Updates apply in memory for the current run.
+
+```yaml
+user_agent:
+  auto_update: true
+```
+
+Set `auto_update: false` to skip the checks. If you have configured `sec_ch_ua`, the browser update refreshes its version values for the WebSocket handshake.
+
 ### Proxy configuration
 
 Only **SOCKS5** proxies are supported. The `username` and `password` fields are optional — only fill them in if your proxy requires authentication. Each block covers one connection: set `max: true` for MAX or `telegram: true` for Telegram.

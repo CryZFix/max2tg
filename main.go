@@ -23,29 +23,44 @@ func safeInt64(m map[string]interface{}, key string) int64 {
 	return 0
 }
 
-func BuildOutput(message src.Message, senderName string, userNames *src.SafeMap, deletionTime *int64, loc *time.Location, notes []string) string {
-	timeStr := src.FormatTime(src.GetMessageTime(message), loc)
-
-	text := ""
-	if message.FormattedHTMLText != nil {
-		text = *message.FormattedHTMLText
-	} else {
-		text = message.Text
+func messageText(text string, formatted *string) string {
+	if formatted != nil {
+		return *formatted
 	}
+	return src.EscapeHTML(text)
+}
+
+func BuildOutput(cfg *src.Config, message src.Message, senderName string, userNames *src.SafeMap, deletionTime *int64, notes []string, chatTitle func() string) string {
+	f := cfg.Formatter
+	timestamp := src.GetMessageTime(message)
+	text := messageText(message.Text, message.FormattedHTMLText)
 
 	if strings.HasPrefix(text, "Добавил") || strings.HasPrefix(text, "Присоединился") || strings.HasPrefix(text, "Создал") {
-		return "🕐 • " + timeStr + "\n\n" + text
+		return f.Event(src.NewEventData(f, timestamp, message.ChatID, text, chatTitle))
 	}
 
-	output := "👤 • " + senderName + "\n🕐 • " + timeStr
+	data := src.NewMessageData(f, timestamp, chatTitle)
+	data.Sender = src.EscapeHTML(senderName)
+	data.SenderID = message.SenderID
+	data.ChatID = message.ChatID
+	data.MessageID = message.ID
+	data.MessageText = text
+	data.Text = text
+	data.Notes = notes
+	data.Attachments = len(message.Attaches)
 
 	if message.Status == src.MessageStatusEDITED && message.UpdateTime != nil {
-		editTimeStr := src.FormatTime(*message.UpdateTime, loc)
-		output += "\n✏️ • [Редактировано " + editTimeStr + "]"
+		data.Edited = true
+		data.EditTime = f.FormatTime(*message.UpdateTime)
 	}
 
-	for _, note := range notes {
-		output += "\n• " + note
+	if deletionTime != nil {
+		data.Deleted = true
+		data.DeleteTime = f.FormatTime(*deletionTime)
+	}
+
+	if linkType, ok := message.Link["type"].(string); ok && linkType == "REPLY" {
+		data.Reply = true
 	}
 
 	if message.ForwardedMessage != nil {
@@ -59,30 +74,17 @@ func BuildOutput(message src.Message, senderName string, userNames *src.SafeMap,
 		if fwdSender == "" {
 			fwdSender = strconv.Itoa(message.ForwardedMessage.ID)
 		}
-		output += "\n• [Пересланное сообщение от " + fwdSender + "]"
-		if deletionTime != nil {
-			deletionTimeStr := src.FormatTime(*deletionTime, loc)
-			output += "\n🗑️ • [Удалено " + deletionTimeStr + "]"
-		}
-		fwdText := ""
-		if message.ForwardedMessage.FormattedHTMLText != nil {
-			fwdText = *message.ForwardedMessage.FormattedHTMLText
-		} else {
-			fwdText = message.ForwardedMessage.Text
-		}
-		output += "\n\n" + fwdText
-	} else {
-		if deletionTime != nil {
-			deletionTimeStr := src.FormatTime(*deletionTime, loc)
-			output += "\n🗑️ • [Удалено " + deletionTimeStr + "]"
-		}
-		output += "\n\n" + text
+		data.Forwarded = true
+		data.ForwardedFrom = src.EscapeHTML(fwdSender)
+		data.ForwardedText = messageText(message.ForwardedMessage.Text, message.ForwardedMessage.FormattedHTMLText)
+		data.Text = data.ForwardedText
+		data.Attachments += len(message.ForwardedMessage.Attaches)
 	}
 
-	return output
+	return f.Message(data)
 }
 
-func HandleControlMessage(message src.Message, userNames *src.SafeMap, loc *time.Location) string {
+func HandleControlMessage(cfg *src.Config, message src.Message, userNames *src.SafeMap, chatTitle func() string) string {
 	if len(message.Attaches) == 0 {
 		return ""
 	}
@@ -104,71 +106,48 @@ func HandleControlMessage(message src.Message, userNames *src.SafeMap, loc *time
 		return ""
 	}
 
-	timeStr := src.FormatTime(src.GetMessageTime(message), loc)
+	f := cfg.Formatter
 
 	getName := func(uid int) string {
-		return userNames.GetOrDefault(strconv.Itoa(uid), strconv.Itoa(uid))
+		return src.EscapeHTML(userNames.GetOrDefault(strconv.Itoa(uid), strconv.Itoa(uid)))
 	}
+
+	data := src.EventTextData{Actor: getName(message.SenderID)}
 
 	switch event {
 	case "joinByLink":
-		userID := controlAttach.UserID
-		if userID == nil {
-			uid := message.SenderID
-			userID = &uid
+		userID := message.SenderID
+		if controlAttach.UserID != nil {
+			userID = *controlAttach.UserID
 		}
-		name := getName(*userID)
-		return "🕐 • " + timeStr + "\n\n" + name + " присоединился(-ась) к чату"
+		data.User = getName(userID)
+		data.Users = data.User
+		data.Count = 1
 
-	case "add":
-		if len(controlAttach.UserIDs) == 0 {
+	case "add", "remove":
+		userIDs := controlAttach.UserIDs
+		if len(userIDs) == 0 && event == "remove" && controlAttach.UserID != nil {
+			userIDs = []int{*controlAttach.UserID}
+		}
+		if len(userIDs) == 0 {
 			return ""
 		}
-		actorName := getName(message.SenderID)
-		addedNames := make([]string, len(controlAttach.UserIDs))
-		for i, uid := range controlAttach.UserIDs {
-			addedNames[i] = getName(uid)
+		names := make([]string, len(userIDs))
+		for i, uid := range userIDs {
+			names[i] = getName(uid)
 		}
-		text := ""
-		if len(addedNames) == 1 {
-			text = actorName + " добавил(-а) " + addedNames[0] + " в чат"
-		} else {
-			text = actorName + " добавил(-а) " + strings.Join(addedNames[:len(addedNames)-1], ", ") + " и " + addedNames[len(addedNames)-1] + " в чат"
-		}
-		return "🕐 • " + timeStr + "\n\n" + text
+		data.User = names[0]
+		data.Users = f.JoinList(names)
+		data.Count = len(names)
 
-	case "remove":
-		var removedUserIDs []int
-		if len(controlAttach.UserIDs) > 0 {
-			removedUserIDs = controlAttach.UserIDs
-		} else if controlAttach.UserID != nil {
-			removedUserIDs = []int{*controlAttach.UserID}
-		} else {
-			return ""
-		}
-		actorName := getName(message.SenderID)
-		removedNames := make([]string, len(removedUserIDs))
-		for i, uid := range removedUserIDs {
-			removedNames[i] = getName(uid)
-		}
-		text := ""
-		if len(removedNames) == 1 {
-			text = actorName + " удалил(-а) " + removedNames[0] + " из чата"
-		} else {
-			text = actorName + " удалил(-а) " + strings.Join(removedNames[:len(removedNames)-1], ", ") + " и " + removedNames[len(removedNames)-1] + " из чата"
-		}
-		return "🕐 • " + timeStr + "\n\n" + text
-
-	case "leave":
-		name := getName(message.SenderID)
-		return "🕐 • " + timeStr + "\n\n" + name + " покинул(-а) чат"
-
-	case "new":
-		actorName := getName(message.SenderID)
-		return "🕐 • " + timeStr + "\n\n" + actorName + " создал(-а) новый чат"
+	case "leave", "new":
+		data.User = data.Actor
+		data.Users = data.Actor
+		data.Count = 1
 	}
 
-	return ""
+	text := f.EventText(event, data)
+	return f.Event(src.NewEventData(f, src.GetMessageTime(message), message.ChatID, text, chatTitle))
 }
 
 var processingMessages sync.Map
@@ -218,10 +197,6 @@ func notifyMaxStartupRecovery(db *src.Database, sender *src.TelegramSender, cfg 
 	}
 }
 
-func tooLargeNote(media *src.MediaFile) string {
-	return "[Файл слишком много весит (" + src.FormatFileSize(media.Size) + ")]"
-}
-
 func resolveContact(client *src.Client, userNames *src.SafeMap, userID int) string {
 	key := strconv.Itoa(userID)
 	if name, ok := userNames.Get(key); ok {
@@ -239,6 +214,32 @@ func resolveContact(client *src.Client, userNames *src.SafeMap, userID int) stri
 	}
 	userNames.Set(key, key)
 	return key
+}
+
+func chatTitleResolver(client *src.Client, userNames *src.SafeMap, message src.Message) func() string {
+	return sync.OnceValue(func() string {
+		chat := client.GetChat(message.ChatID)
+		if chat == nil || chat.Title == "" && len(chat.Participants) == 0 {
+			if chats, err := client.GetChatInfo([]int{message.ChatID}); err == nil && len(chats) > 0 {
+				chat = &chats[0]
+			}
+		}
+		if chat != nil {
+			if chat.Title != "" {
+				return chat.Title
+			}
+			me := client.GetMe()
+			for userID := range chat.Participants {
+				if me == nil || userID != me.ID {
+					return resolveContact(client, userNames, userID)
+				}
+			}
+		}
+		if message.SenderID != 0 {
+			return resolveContact(client, userNames, message.SenderID)
+		}
+		return fmt.Sprintf("Chat %d", message.ChatID)
+	})
 }
 
 func ProcessMessage(client *src.Client, db *src.Database, sender *src.TelegramSender, message src.Message, userNames *src.SafeMap, channelNames *src.SafeIntMap, cfg *src.Config) {
@@ -261,29 +262,9 @@ func ProcessMessage(client *src.Client, db *src.Database, sender *src.TelegramSe
 
 	src.Logf("Processing message %d from chat %d (sender %d)", message.ID, message.ChatID, message.SenderID)
 
-	isVirtual := route.TelegramChatID == cfg.DefaultGroupChatID
-
-	if isVirtual {
-		chatTitle := fmt.Sprintf("Chat %d", message.ChatID)
-		chat := client.GetChat(message.ChatID)
-		if chat != nil && chat.Title != "" {
-			chatTitle = chat.Title
-		} else {
-			chats, err := client.GetChatInfo([]int{message.ChatID})
-			if err == nil && len(chats) > 0 && chats[0].Title != "" {
-				chatTitle = chats[0].Title
-			}
-		}
-		if chatTitle == fmt.Sprintf("Chat %d", message.ChatID) {
-			contacts, err := client.GetContacts([]int{message.SenderID})
-			if err == nil && len(contacts) > 0 {
-				name := strings.TrimSpace(contacts[0].FirstName + " " + contacts[0].LastName)
-				if name != "" {
-					chatTitle = name
-				}
-			}
-		}
-		if _, err := sender.EnsureTopicExists(message.ChatID, chatTitle); err != nil {
+	title := chatTitleResolver(client, userNames, message)
+	if route.TelegramChatID == cfg.DefaultGroupChatID {
+		if _, err := sender.EnsureTopicExists(message.ChatID, title()); err != nil {
 			src.Logf("Failed to create topic for chat %d: %v", message.ChatID, err)
 			return
 		}
@@ -358,9 +339,7 @@ func ProcessMessage(client *src.Client, db *src.Database, sender *src.TelegramSe
 		}
 	}
 
-	loc := cfg.GetTimezone()
-
-	if controlOutput := HandleControlMessage(message, userNames, loc); controlOutput != "" {
+	if controlOutput := HandleControlMessage(cfg, message, userNames, title); controlOutput != "" {
 		tgMsgID, err := sender.SendMessage(controlOutput, message.ChatID, nil)
 		if err != nil {
 			src.Logf("Failed to send control message to Telegram: %v", err)
@@ -387,7 +366,7 @@ func ProcessMessage(client *src.Client, db *src.Database, sender *src.TelegramSe
 			return false
 		}
 		if media.TooLarge {
-			mediaNotes = append(mediaNotes, tooLargeNote(media))
+			mediaNotes = append(mediaNotes, cfg.Formatter.FileTooLarge(media.Size))
 			return false
 		}
 		*list = append(*list, media)
@@ -471,7 +450,7 @@ func ProcessMessage(client *src.Client, db *src.Database, sender *src.TelegramSe
 	}
 
 	senderName := userNames.GetOrDefault(strconv.Itoa(message.SenderID), strconv.Itoa(message.SenderID))
-	output := BuildOutput(message, senderName, userNames, nil, loc, mediaNotes)
+	output := BuildOutput(cfg, message, senderName, userNames, nil, mediaNotes, title)
 
 	var replyToMsgID *int
 	if message.Link != nil {
@@ -586,9 +565,8 @@ func HandleEditedMessage(client *src.Client, db *src.Database, sender *src.Teleg
 		resolveContact(client, userNames, *message.ForwardedMessage.SenderID)
 	}
 
-	loc := cfg.GetTimezone()
 	senderName := userNames.GetOrDefault(strconv.Itoa(message.SenderID), strconv.Itoa(message.SenderID))
-	output := BuildOutput(message, senderName, userNames, nil, loc, nil)
+	output := BuildOutput(cfg, message, senderName, userNames, nil, nil, chatTitleResolver(client, userNames, message))
 
 	tgMsgID := int(safeInt64(existing, "tg_message_id"))
 	if tgMsgID == 0 {
@@ -686,11 +664,10 @@ func HandleDeletedMessage(client *src.Client, db *src.Database, sender *src.Tele
 	if message.UpdateTime != nil {
 		deletionTimestamp = *message.UpdateTime
 	} else {
-		deletionTimestamp = time.Now().Unix()
+		deletionTimestamp = time.Now().UnixMilli()
 	}
 
-	loc := cfg.GetTimezone()
-	output := BuildOutput(message, senderName, userNames, &deletionTimestamp, loc, nil)
+	output := BuildOutput(cfg, message, senderName, userNames, &deletionTimestamp, nil, chatTitleResolver(client, userNames, message))
 
 	hasAttachments := len(message.Attaches) > 0
 	if message.ForwardedMessage != nil {
@@ -772,6 +749,7 @@ func main() {
 		return
 	}
 	src.Logf("Starting %s...", src.GetVersionInfo())
+	src.UpdateClientVersions(cfg)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	latestVersion, updateAvailable, err := src.CheckForUpdates(ctx)
@@ -825,7 +803,7 @@ func main() {
 	client.OnDisconnected(func(reason string) {
 		src.Logf("Disconnected: %s", reason)
 		if cfg.TGDebugUserID != 0 {
-			if err := telegramSender.SendDebugMessage("Disconnected: "+reason, cfg.TGDebugUserID); err != nil {
+			if err := telegramSender.SendDebugMessage(cfg.Formatter.Disconnected(reason), cfg.TGDebugUserID); err != nil {
 				src.Logf("Failed to send disconnect debug message: %v", err)
 			}
 		}
@@ -834,7 +812,7 @@ func main() {
 	client.OnAfterReconnect(func() {
 		src.Logf("Reconnected!")
 		if cfg.TGDebugUserID != 0 {
-			if err := telegramSender.SendDebugMessage("Reconnected!", cfg.TGDebugUserID); err != nil {
+			if err := telegramSender.SendDebugMessage(cfg.Formatter.Reconnected(), cfg.TGDebugUserID); err != nil {
 				src.Logf("Failed to send reconnect debug message: %v", err)
 			}
 		}
@@ -848,10 +826,7 @@ func main() {
 		if cfg.TGDebugUserID == 0 {
 			return
 		}
-		message := "MAX authorization failed. Update MAX_TOKEN in the .env file to restore the session automatically."
-		if authErr, ok := err.(*src.AuthenticationError); ok && authErr.Code != "" {
-			message = fmt.Sprintf("MAX authorization failed (%s). Update MAX_TOKEN in the .env file to restore the session automatically.", authErr.Code)
-		}
+		message := cfg.Formatter.SessionExpired(err)
 		if sendErr := telegramSender.SendDebugMessage(message, cfg.TGDebugUserID); sendErr != nil {
 			src.Logf("Failed to send authorization debug message: %v", sendErr)
 		}
@@ -860,7 +835,7 @@ func main() {
 	client.OnAuthenticationRestored(func() {
 		src.Logf("MAX session restored")
 		if cfg.TGDebugUserID != 0 {
-			if err := telegramSender.SendDebugMessage("MAX session restored!", cfg.TGDebugUserID); err != nil {
+			if err := telegramSender.SendDebugMessage(cfg.Formatter.SessionRestored(), cfg.TGDebugUserID); err != nil {
 				src.Logf("Failed to send authorization recovery debug message: %v", err)
 			}
 		}

@@ -134,6 +134,8 @@ type ProxyConfig struct {
 }
 
 type UserAgentConfig struct {
+	AutoUpdate   *bool  `yaml:"auto_update"`
+	SecChUA      string `yaml:"sec_ch_ua,omitempty"`
 	UserAgent    string `yaml:"user_agent"`
 	Locale       string `yaml:"locale"`
 	DeviceLocale string `yaml:"device_locale"`
@@ -190,6 +192,9 @@ type Config struct {
 
 	PingTimeout       time.Duration `yaml:"ping_timeout"`
 	AuthRetryInterval time.Duration `yaml:"auth_retry_interval"`
+
+	MessageFormat MessageFormatConfig `yaml:"message_format"`
+	Formatter     *Formatter          `yaml:"-"`
 
 	Proxies      []ProxyConfig    `yaml:"proxy"`
 	UserAgent    *UserAgentConfig `yaml:"user_agent"`

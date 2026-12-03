@@ -207,6 +207,10 @@ func (c *Connection) Connect() error {
 		"Cache-Control":         {"no-cache"},
 	}
 
+	if c.config.UserAgent.SecChUA != "" {
+		headers["Sec-CH-UA"] = []string{c.config.UserAgent.SecChUA}
+	}
+
 	dialer := websocket.Dialer{
 		HandshakeTimeout:  websocketHandshakeTimeout,
 		EnableCompression: true,
